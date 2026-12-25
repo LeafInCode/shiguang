@@ -28,6 +28,11 @@ const ADMIN_PASSCODE_KEY = '__auth:adminPasscodeHash';
 const ELDER_PASSCODE_KEY = '__auth:elderPasscodeHash';
 const MEDIA_TICKET_SECRET_KEY = '__auth:mediaTicketSecret';
 
+const MIGRATION_TIMELINE_KEY = '__migration:timeline_v1';
+const MIGRATION_CARELOGS_KEY = '__migration:careLogs_v1';
+const BACKUP_TIMELINE_KEY = '__backup:pre_v3_timeline';
+const BACKUP_CARELOGS_KEY = '__backup:pre_v3_careLogs';
+
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 const MEDIA_TICKET_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 const MAX_JSON_MEDIA_BYTES = 80 * 1024 * 1024; // 80 MB decoded base64 fallback
@@ -133,6 +138,7 @@ export function detectMediaMimeFromHeader(buf: Buffer, mimeHint?: string): strin
 export class LocalVaultDb {
   readonly dataDir: string;
   readonly mediaDir: string;
+  readonly thumbDir: string;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly loginAttempts = new Map<
@@ -145,9 +151,11 @@ export class LocalVaultDb {
       customDataDir || process.env.SHIGUANG_DATA_DIR || path.resolve(process.cwd(), 'data')
     );
     this.mediaDir = path.resolve(this.dataDir, 'media');
+    this.thumbDir = path.resolve(this.mediaDir, 'thumbs');
     this.dbPath = path.resolve(this.dataDir, 'shiguang.sqlite');
 
     fs.mkdirSync(this.mediaDir, { recursive: true });
+    fs.mkdirSync(this.thumbDir, { recursive: true });
 
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
@@ -162,6 +170,29 @@ export class LocalVaultDb {
         version INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS timeline_entries (
+        id TEXT PRIMARY KEY,
+        date TEXT NOT NULL DEFAULT '',
+        time TEXT NOT NULL DEFAULT '',
+        seq INTEGER NOT NULL DEFAULT 0,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_timeline_order
+        ON timeline_entries(date DESC, time DESC, seq ASC);
+
+      CREATE TABLE IF NOT EXISTS care_logs (
+        id TEXT PRIMARY KEY,
+        date TEXT NOT NULL DEFAULT '',
+        time TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        seq INTEGER NOT NULL DEFAULT 0,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_care_logs_order
+        ON care_logs(date DESC, time DESC, seq ASC);
 
       CREATE TABLE IF NOT EXISTS media_files (
         id TEXT PRIMARY KEY,
@@ -185,6 +216,10 @@ export class LocalVaultDb {
     if (!cols.some((c) => c.name === 'media_kind')) {
       this.db.exec("ALTER TABLE media_files ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image';");
     }
+
+    // Non-destructive, idempotent startup migration for legacy kv_state timeline & careLogs blobs
+    this.migrateNormalizedCollection('timeline', 'timeline_entries', MIGRATION_TIMELINE_KEY, BACKUP_TIMELINE_KEY);
+    this.migrateNormalizedCollection('careLogs', 'care_logs', MIGRATION_CARELOGS_KEY, BACKUP_CARELOGS_KEY);
 
     this.pruneExpiredSessions();
   }
@@ -481,7 +516,207 @@ export class LocalVaultDb {
     this.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
   }
 
-  // ---------- Collections (Optimistic Versioned KV) ----------
+  // ---------- Collections (Normalized SQLite Tables + Optimistic Versioned KV) ----------
+
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors if transaction already closed
+      }
+      throw err;
+    }
+  }
+
+  private getTableName(key: 'timeline' | 'careLogs'): 'timeline_entries' | 'care_logs' {
+    return key === 'timeline' ? 'timeline_entries' : 'care_logs';
+  }
+
+  private isNormalizedKey(key: string): key is 'timeline' | 'careLogs' {
+    return key === 'timeline' || key === 'careLogs';
+  }
+
+  private migrateNormalizedCollection(
+    kvKey: 'timeline' | 'careLogs',
+    tableName: 'timeline_entries' | 'care_logs',
+    migrationFlagKey: string,
+    backupKey: string
+  ): void {
+    if (this.getInternalString(migrationFlagKey) === '1') {
+      return;
+    }
+
+    this.withTransaction(() => {
+      if (this.getInternalString(migrationFlagKey) === '1') {
+        return;
+      }
+
+      const row = this.db
+        .prepare('SELECT value_json, version, updated_at FROM kv_state WHERE key = ?')
+        .get(kvKey) as
+        | { value_json: string; version: number; updated_at: string }
+        | undefined;
+
+      const countRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM ${tableName}`)
+        .get() as { cnt: number };
+      const existingCount = Number(countRow?.cnt || 0);
+
+      if (row) {
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(row.value_json);
+        } catch {
+          parsed = null;
+        }
+
+        if (Array.isArray(parsed)) {
+          // Preserve an untouched pre-upgrade snapshot inside SQLite before transitioning storage layout
+          const existingBackup = this.db
+            .prepare('SELECT key FROM kv_state WHERE key = ?')
+            .get(backupKey) as { key: string } | undefined;
+          if (!existingBackup) {
+            this.db
+              .prepare(
+                'INSERT INTO kv_state (key, value_json, version, updated_at) VALUES (?, ?, ?, ?)'
+              )
+              .run(backupKey, row.value_json, row.version, row.updated_at);
+          }
+
+          if (existingCount === 0) {
+            const now = row.updated_at || new Date().toISOString();
+            if (tableName === 'timeline_entries') {
+              const ins = this.db.prepare(
+                `INSERT OR IGNORE INTO timeline_entries (id, date, time, seq, data_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)`
+              );
+              parsed.forEach((entry, idx) => {
+                if (!entry || typeof entry !== 'object') return;
+                const obj = entry as Record<string, unknown>;
+                const id =
+                  typeof obj.id === 'string' && obj.id.trim()
+                    ? obj.id
+                    : `migrated-tl-${idx}-${Date.now()}`;
+                const normalized = obj.id === id ? obj : { ...obj, id };
+                const date = typeof obj.date === 'string' ? obj.date : '';
+                const time = typeof obj.time === 'string' ? obj.time : '';
+                ins.run(id, date, time, idx, JSON.stringify(normalized), now);
+              });
+            } else {
+              const ins = this.db.prepare(
+                `INSERT OR IGNORE INTO care_logs (id, date, time, category, seq, data_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`
+              );
+              parsed.forEach((entry, idx) => {
+                if (!entry || typeof entry !== 'object') return;
+                const obj = entry as Record<string, unknown>;
+                const id =
+                  typeof obj.id === 'string' && obj.id.trim()
+                    ? obj.id
+                    : `migrated-care-${idx}-${Date.now()}`;
+                const normalized = obj.id === id ? obj : { ...obj, id };
+                const date = typeof obj.date === 'string' ? obj.date : '';
+                const time = typeof obj.time === 'string' ? obj.time : '';
+                const category = typeof obj.category === 'string' ? obj.category : '';
+                ins.run(id, date, time, category, idx, JSON.stringify(normalized), now);
+              });
+            }
+          }
+        }
+      }
+
+      this.setInternalString(migrationFlagKey, '1');
+    });
+  }
+
+  private readNormalizedItems(key: 'timeline' | 'careLogs'): unknown[] {
+    const tableName = this.getTableName(key);
+    const rows = this.db
+      .prepare(`SELECT data_json FROM ${tableName} ORDER BY seq ASC`)
+      .all() as Array<{ data_json: string }>;
+    const items: unknown[] = [];
+    for (const row of rows) {
+      try {
+        items.push(JSON.parse(row.data_json));
+      } catch {
+        // Skip corrupted row safely
+      }
+    }
+    return items;
+  }
+
+  private bumpCollectionMetaVersion(key: 'timeline' | 'careLogs', now: string): number {
+    const row = this.db
+      .prepare('SELECT version FROM kv_state WHERE key = ?')
+      .get(key) as { version: number } | undefined;
+    const nextVersion = row ? row.version + 1 : 1;
+    if (row) {
+      this.db
+        .prepare('UPDATE kv_state SET value_json = ?, version = ?, updated_at = ? WHERE key = ?')
+        .run('"__normalized__"', nextVersion, now, key);
+    } else {
+      this.db
+        .prepare('INSERT INTO kv_state (key, value_json, version, updated_at) VALUES (?, ?, ?, ?)')
+        .run(key, '"__normalized__"', nextVersion, now);
+    }
+    return nextVersion;
+  }
+
+  getCollectionVersions(): Record<string, number> {
+    const rows = this.db
+      .prepare("SELECT key, version FROM kv_state WHERE substr(key, 1, 2) != '__'")
+      .all() as Array<{ key: string; version: number }>;
+    const versions: Record<string, number> = {};
+    for (const row of rows) {
+      if (ALLOWED_COLLECTIONS.has(row.key)) {
+        versions[row.key] = row.version;
+      }
+    }
+    return versions;
+  }
+
+  getCollectionsByKeys(keys: string[]): Record<string, StateRecord> {
+    const validKeys = Array.from(new Set(keys.filter((k) => ALLOWED_COLLECTIONS.has(k))));
+    if (validKeys.length === 0) return {};
+    const placeholders = validKeys.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`SELECT key, value_json, version, updated_at FROM kv_state WHERE key IN (${placeholders})`)
+      .all(...validKeys) as Array<{
+      key: string;
+      value_json: string;
+      version: number;
+      updated_at: string;
+    }>;
+    const result: Record<string, StateRecord> = {};
+    for (const row of rows) {
+      try {
+        if (this.isNormalizedKey(row.key)) {
+          result[row.key] = {
+            key: row.key,
+            value: this.readNormalizedItems(row.key),
+            version: row.version,
+            updatedAt: row.updated_at,
+          };
+        } else {
+          result[row.key] = {
+            key: row.key,
+            value: JSON.parse(row.value_json),
+            version: row.version,
+            updatedAt: row.updated_at,
+          };
+        }
+      } catch {
+        // Skip corrupted JSON row safely
+      }
+    }
+    return result;
+  }
 
   getAllCollections(): Record<string, StateRecord> {
     const stmt = this.db.prepare(
@@ -497,12 +732,21 @@ export class LocalVaultDb {
     for (const row of rows) {
       if (!ALLOWED_COLLECTIONS.has(row.key)) continue;
       try {
-        result[row.key] = {
-          key: row.key,
-          value: JSON.parse(row.value_json),
-          version: row.version,
-          updatedAt: row.updated_at,
-        };
+        if (this.isNormalizedKey(row.key)) {
+          result[row.key] = {
+            key: row.key,
+            value: this.readNormalizedItems(row.key),
+            version: row.version,
+            updatedAt: row.updated_at,
+          };
+        } else {
+          result[row.key] = {
+            key: row.key,
+            value: JSON.parse(row.value_json),
+            version: row.version,
+            updatedAt: row.updated_at,
+          };
+        }
       } catch {
         // Skip corrupted JSON row safely
       }
@@ -519,6 +763,14 @@ export class LocalVaultDb {
       | { key: string; value_json: string; version: number; updated_at: string }
       | undefined;
     if (!row) return null;
+    if (this.isNormalizedKey(row.key)) {
+      return {
+        key: row.key,
+        value: this.readNormalizedItems(row.key),
+        version: row.version,
+        updatedAt: row.updated_at,
+      };
+    }
     return {
       key: row.key,
       value: JSON.parse(row.value_json),
@@ -536,6 +788,90 @@ export class LocalVaultDb {
     if (!ALLOWED_COLLECTIONS.has(key)) {
       throw new Error('Unsupported collection key');
     }
+
+    if (this.isNormalizedKey(key)) {
+      if (!Array.isArray(value)) {
+        throw new Error(`Normalized collection ${key} requires an array value`);
+      }
+      const tableName = this.getTableName(key);
+      return this.withTransaction(() => {
+        const metaRow = this.db
+          .prepare('SELECT version, updated_at FROM kv_state WHERE key = ?')
+          .get(key) as { version: number; updated_at: string } | undefined;
+
+        if (!force && metaRow && typeof baseVersion === 'number' && baseVersion < metaRow.version) {
+          return {
+            conflict: true as const,
+            latest: {
+              key,
+              value: this.readNormalizedItems(key),
+              version: metaRow.version,
+              updatedAt: metaRow.updated_at,
+            },
+          };
+        }
+
+        const now = new Date().toISOString();
+        this.db.prepare(`DELETE FROM ${tableName}`).run();
+
+        if (tableName === 'timeline_entries') {
+          const ins = this.db.prepare(
+            `INSERT INTO timeline_entries (id, date, time, seq, data_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               date = excluded.date,
+               time = excluded.time,
+               seq = excluded.seq,
+               data_json = excluded.data_json,
+               updated_at = excluded.updated_at`
+          );
+          value.forEach((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return;
+            const obj = entry as Record<string, unknown>;
+            const id =
+              typeof obj.id === 'string' && obj.id.trim()
+                ? obj.id
+                : `tl-auto-${idx}-${Date.now()}`;
+            const normalized = obj.id === id ? obj : { ...obj, id };
+            const date = typeof obj.date === 'string' ? obj.date : '';
+            const time = typeof obj.time === 'string' ? obj.time : '';
+            ins.run(id, date, time, idx, JSON.stringify(normalized), now);
+          });
+        } else {
+          const ins = this.db.prepare(
+            `INSERT INTO care_logs (id, date, time, category, seq, data_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               date = excluded.date,
+               time = excluded.time,
+               category = excluded.category,
+               seq = excluded.seq,
+               data_json = excluded.data_json,
+               updated_at = excluded.updated_at`
+          );
+          value.forEach((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return;
+            const obj = entry as Record<string, unknown>;
+            const id =
+              typeof obj.id === 'string' && obj.id.trim()
+                ? obj.id
+                : `care-auto-${idx}-${Date.now()}`;
+            const normalized = obj.id === id ? obj : { ...obj, id };
+            const date = typeof obj.date === 'string' ? obj.date : '';
+            const time = typeof obj.time === 'string' ? obj.time : '';
+            const category = typeof obj.category === 'string' ? obj.category : '';
+            ins.run(id, date, time, category, idx, JSON.stringify(normalized), now);
+          });
+        }
+
+        const nextVersion = this.bumpCollectionMetaVersion(key, now);
+        return {
+          conflict: false as const,
+          record: { key, value, version: nextVersion, updatedAt: now },
+        };
+      });
+    }
+
     const existing = this.getCollection(key);
     if (!force && existing && typeof baseVersion === 'number' && baseVersion < existing.version) {
       return { conflict: true, latest: existing };
@@ -560,25 +896,229 @@ export class LocalVaultDb {
     };
   }
 
+  upsertCollectionItem(
+    key: 'timeline' | 'careLogs',
+    rawItem: Record<string, unknown>,
+    baseVersion?: number,
+    force = false
+  ):
+    | { conflict: false; version: number; updatedAt: string; item: Record<string, unknown> }
+    | { conflict: true; latest: StateRecord } {
+    if (!rawItem || typeof rawItem !== 'object' || typeof rawItem.id !== 'string' || !rawItem.id.trim()) {
+      throw new Error('Item must include a valid string id');
+    }
+    const tableName = this.getTableName(key);
+    const id = rawItem.id.trim();
+    const item = rawItem.id === id ? rawItem : { ...rawItem, id };
+    const date = typeof item.date === 'string' ? item.date : '';
+    const time = typeof item.time === 'string' ? item.time : '';
+    const category = typeof item.category === 'string' ? item.category : '';
+
+    return this.withTransaction(() => {
+      const metaRow = this.db
+        .prepare('SELECT version, updated_at FROM kv_state WHERE key = ?')
+        .get(key) as { version: number; updated_at: string } | undefined;
+
+      if (!force && metaRow && typeof baseVersion === 'number' && baseVersion < metaRow.version) {
+        return {
+          conflict: true as const,
+          latest: {
+            key,
+            value: this.readNormalizedItems(key),
+            version: metaRow.version,
+            updatedAt: metaRow.updated_at,
+          },
+        };
+      }
+
+      const now = new Date().toISOString();
+      const json = JSON.stringify(item);
+      const existingRow = this.db
+        .prepare(`SELECT seq FROM ${tableName} WHERE id = ?`)
+        .get(id) as { seq: number } | undefined;
+
+      if (existingRow) {
+        if (tableName === 'timeline_entries') {
+          this.db
+            .prepare(
+              'UPDATE timeline_entries SET date = ?, time = ?, data_json = ?, updated_at = ? WHERE id = ?'
+            )
+            .run(date, time, json, now, id);
+        } else {
+          this.db
+            .prepare(
+              'UPDATE care_logs SET date = ?, time = ?, category = ?, data_json = ?, updated_at = ? WHERE id = ?'
+            )
+            .run(date, time, category, json, now, id);
+        }
+      } else {
+        const minRow = this.db
+          .prepare(`SELECT MIN(seq) AS min_seq FROM ${tableName}`)
+          .get() as { min_seq: number | null };
+        const nextSeq = typeof minRow?.min_seq === 'number' ? minRow.min_seq - 1 : 0;
+        if (tableName === 'timeline_entries') {
+          this.db
+            .prepare(
+              'INSERT INTO timeline_entries (id, date, time, seq, data_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+            )
+            .run(id, date, time, nextSeq, json, now);
+        } else {
+          this.db
+            .prepare(
+              'INSERT INTO care_logs (id, date, time, category, seq, data_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )
+            .run(id, date, time, category, nextSeq, json, now);
+        }
+      }
+
+      const nextVersion = this.bumpCollectionMetaVersion(key, now);
+      return {
+        conflict: false as const,
+        version: nextVersion,
+        updatedAt: now,
+        item,
+      };
+    });
+  }
+
+  deleteCollectionItem(
+    key: 'timeline' | 'careLogs',
+    id: string,
+    baseVersion?: number,
+    force = false
+  ):
+    | { conflict: false; deleted: boolean; version: number; updatedAt: string }
+    | { conflict: true; latest: StateRecord } {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      throw new Error('Item id is required');
+    }
+    const tableName = this.getTableName(key);
+
+    return this.withTransaction(() => {
+      const metaRow = this.db
+        .prepare('SELECT version, updated_at FROM kv_state WHERE key = ?')
+        .get(key) as { version: number; updated_at: string } | undefined;
+
+      if (!force && metaRow && typeof baseVersion === 'number' && baseVersion < metaRow.version) {
+        return {
+          conflict: true as const,
+          latest: {
+            key,
+            value: this.readNormalizedItems(key),
+            version: metaRow.version,
+            updatedAt: metaRow.updated_at,
+          },
+        };
+      }
+
+      const res = this.db.prepare(`DELETE FROM ${tableName} WHERE id = ?`).run(cleanId);
+      const deleted = Number(res.changes || 0) > 0;
+      const now = new Date().toISOString();
+      const nextVersion = deleted
+        ? this.bumpCollectionMetaVersion(key, now)
+        : (metaRow?.version ?? 0);
+
+      return {
+        conflict: false as const,
+        deleted,
+        version: nextVersion,
+        updatedAt: now,
+      };
+    });
+  }
+
+  queryTimelinePage(opts?: {
+    limit?: number;
+    offset?: number;
+    monthKey?: string;
+  }): {
+    items: unknown[];
+    total: number;
+    hasMore: boolean;
+    nextOffset: number;
+    version: number;
+  } {
+    const limit = Math.min(200, Math.max(1, Math.floor(opts?.limit ?? 60)));
+    const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
+    const monthKey = typeof opts?.monthKey === 'string' && /^\d{4}-\d{2}$/.test(opts.monthKey)
+      ? opts.monthKey
+      : '';
+
+    const whereClause = monthKey ? 'WHERE substr(date, 1, 7) = ?' : '';
+    const countRow = (monthKey
+      ? this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM timeline_entries ${whereClause}`)
+          .get(monthKey)
+      : this.db.prepare('SELECT COUNT(*) AS cnt FROM timeline_entries').get()) as { cnt: number };
+    const total = Number(countRow?.cnt || 0);
+
+    const rows = (monthKey
+      ? this.db
+          .prepare(
+            `SELECT data_json FROM timeline_entries ${whereClause}
+             ORDER BY date DESC, time DESC, seq ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(monthKey, limit, offset)
+      : this.db
+          .prepare(
+            `SELECT data_json FROM timeline_entries
+             ORDER BY date DESC, time DESC, seq ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(limit, offset)) as Array<{ data_json: string }>;
+
+    const items: unknown[] = [];
+    for (const r of rows) {
+      try {
+        items.push(JSON.parse(r.data_json));
+      } catch {
+        // Ignore malformed row
+      }
+    }
+
+    const metaRow = this.db
+      .prepare('SELECT version FROM kv_state WHERE key = ?')
+      .get('timeline') as { version: number } | undefined;
+
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+      nextOffset: offset + items.length,
+      version: Number(metaRow?.version || 0),
+    };
+  }
+
   applyElderInteraction(params: {
     entryId: string;
     action: 'heart' | 'note';
     author?: string;
     text?: string;
   }):
-    | { ok: true; timeline: StateRecord; auditLogs?: StateRecord }
+    | { ok: true; timeline: StateRecord; item: Record<string, unknown>; auditLogs?: StateRecord }
     | { ok: false; status: number; error: string } {
-    const timelineRec = this.getCollection('timeline');
-    if (!timelineRec || !Array.isArray(timelineRec.value)) {
-      return { ok: false, status: 404, error: '相册暂无记录' };
-    }
-    const entries = timelineRec.value as Array<Record<string, unknown>>;
-    const idx = entries.findIndex((item) => item && item.id === params.entryId);
-    if (idx === -1) {
+    const row = this.db
+      .prepare('SELECT data_json FROM timeline_entries WHERE id = ?')
+      .get(params.entryId) as { data_json: string } | undefined;
+    if (!row) {
+      const countRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM timeline_entries')
+        .get() as { cnt: number };
+      if (Number(countRow?.cnt || 0) === 0) {
+        return { ok: false, status: 404, error: '相册暂无记录' };
+      }
       return { ok: false, status: 404, error: '未找到对应的成长瞬影' };
     }
 
-    const target = { ...entries[idx] };
+    let target: Record<string, unknown>;
+    try {
+      target = { ...(JSON.parse(row.data_json) as Record<string, unknown>) };
+    } catch {
+      return { ok: false, status: 500, error: '成长记录数据异常' };
+    }
+
     const hhmm = new Date().toTimeString().slice(0, 5);
     let auditDetail = '';
 
@@ -607,12 +1147,20 @@ export class LocalVaultDb {
       auditDetail = `${cleanAuthor}：${cleanText}`;
     }
 
-    const nextEntries = [...entries];
-    nextEntries[idx] = target;
-    const savedTimeline = this.putCollection('timeline', nextEntries, undefined, true);
-    if (savedTimeline.conflict) {
-      return { ok: false, status: 409, error: '更新冲突，请重试' };
-    }
+    const now = new Date().toISOString();
+    const nextVersion = this.withTransaction(() => {
+      this.db
+        .prepare('UPDATE timeline_entries SET data_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(target), now, params.entryId);
+      return this.bumpCollectionMetaVersion('timeline', now);
+    });
+
+    const timelineRecord: StateRecord = {
+      key: 'timeline',
+      value: this.readNormalizedItems('timeline'),
+      version: nextVersion,
+      updatedAt: now,
+    };
 
     let auditRecord: StateRecord | undefined;
     const existingAudit = this.getCollection('auditLogs');
@@ -632,7 +1180,7 @@ export class LocalVaultDb {
       auditRecord = savedAudit.record;
     }
 
-    return { ok: true, timeline: savedTimeline.record, auditLogs: auditRecord };
+    return { ok: true, timeline: timelineRecord, item: target, auditLogs: auditRecord };
   }
 
   // ---------- Media Disk Vault (Large Originals + Video Streaming) ----------
@@ -855,6 +1403,92 @@ export class LocalVaultDb {
     };
   }
 
+  private resolveSafeThumbPath(filename: string): string {
+    const resolved = path.resolve(this.thumbDir, filename);
+    if (!resolved.startsWith(this.thumbDir + path.sep)) {
+      throw new Error('Invalid thumb path');
+    }
+    return resolved;
+  }
+
+  private removeThumbsForId(id: string): void {
+    if (!SAFE_MEDIA_ID_RE.test(id)) return;
+    for (const ext of ['webp', 'jpg', 'png']) {
+      try {
+        const p = this.resolveSafeThumbPath(`${id}.${ext}`);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // Ignore thumb removal errors
+      }
+    }
+  }
+
+  saveMediaThumbFromBuffer(
+    id: string,
+    buf: Buffer
+  ): { id: string; mime: string; sizeBytes: number; url: string } {
+    if (!SAFE_MEDIA_ID_RE.test(id)) {
+      throw new Error('无效的媒体 ID');
+    }
+    if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {
+      throw new Error('缩略图大小需在 1B 到 2MB 之间');
+    }
+    const detectedMime = detectMediaMimeFromHeader(buf);
+    if (
+      detectedMime !== 'image/jpeg' &&
+      detectedMime !== 'image/webp' &&
+      detectedMime !== 'image/png'
+    ) {
+      throw new Error('缩略图仅支持 JPEG / WebP / PNG');
+    }
+    const ext = MIME_TO_META[detectedMime].ext;
+    const filename = `${id}.${ext}`;
+    const targetPath = this.resolveSafeThumbPath(filename);
+    const tmpPath = this.resolveSafeThumbPath(`.thumb_${crypto.randomUUID().replace(/-/g, '')}.tmp`);
+    this.removeThumbsForId(id);
+    try {
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore
+      }
+      throw err;
+    }
+    return {
+      id,
+      mime: detectedMime,
+      sizeBytes: buf.length,
+      url: `/api/media/${encodeURIComponent(id)}/thumb`,
+    };
+  }
+
+  getMediaThumb(
+    id: string
+  ): { filePath: string; mime: string; sizeBytes: number; filename: string } | null {
+    if (!SAFE_MEDIA_ID_RE.test(id)) return null;
+    const candidates: Array<{ ext: string; mime: string }> = [
+      { ext: 'webp', mime: 'image/webp' },
+      { ext: 'jpg', mime: 'image/jpeg' },
+      { ext: 'png', mime: 'image/png' },
+    ];
+    for (const c of candidates) {
+      const filename = `${id}.${c.ext}`;
+      const filePath = this.resolveSafeThumbPath(filename);
+      if (fs.existsSync(filePath)) {
+        try {
+          const stat = fs.statSync(filePath);
+          return { filePath, mime: c.mime, sizeBytes: stat.size, filename };
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
   deleteMedia(id: string): boolean {
     if (!SAFE_MEDIA_ID_RE.test(id)) return false;
     const existing = this.getMedia(id);
@@ -865,6 +1499,7 @@ export class LocalVaultDb {
         // Ignore missing file on disk
       }
     }
+    this.removeThumbsForId(id);
     const stmt = this.db.prepare('DELETE FROM media_files WHERE id = ?');
     const res = stmt.run(id);
     return Number(res.changes || 0) > 0;

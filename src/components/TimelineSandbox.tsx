@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Film,
@@ -16,7 +16,10 @@ import {
 } from 'lucide-react';
 import { TimelineEntry } from '../data/sandboxSeed';
 import { formatFileSizeLabel, stripImageExifLocally } from '../utils/crypto';
-import { computeImageDHash, dHashSimilarityPercent } from '../utils/vaultCrypto';
+import {
+  computeFastFileHash,
+  dHashSimilarityPercent,
+} from '../utils/vaultCrypto';
 import {
   compareTimelineEntriesDesc,
   computeBabyAgeTag,
@@ -33,10 +36,12 @@ import {
   getTimestampSourceLabel,
   TimestampSource,
 } from '../utils/mediaMetadata';
+import { createVideoPosterBlob, prepareImageInBackground } from '../utils/mediaThumb';
 import { getMediaStorageInfo, saveMediaDataUrl, saveMediaFile } from '../utils/mediaStore';
 import { isVideoMediaRef, SafeImage } from './SafeImage';
 import { PhotoLightbox } from './PhotoLightbox';
 import { TimelineEditSheet } from './TimelineEditSheet';
+import { VirtualFixedRowList, VirtualVariableList } from './WindowedVirtualList';
 
 type PhotoViewMode = 'grid' | 'story';
 type TimeScope = 'all' | 'week' | 'month';
@@ -48,48 +53,16 @@ interface PendingBatchItem {
   uid: string;
   kind: 'image' | 'video';
   rawFile: File;
+  thumbBlob: Blob | null;
   previewUrl: string;
   origSizeKB: number;
   imageDims: string;
   hash: string;
+  fileHash: string;
   captureDate: string;
   captureTime: string;
   timeSource: TimestampSource;
   duplicateMatch: { title: string; similarity: number } | null;
-}
-
-async function createLightweightPreviewThumb(
-  file: File
-): Promise<{ previewUrl: string; dims: string } | null> {
-  const objUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('decode failed'));
-      el.src = objUrl;
-    });
-    const w = img.naturalWidth || 0;
-    const h = img.naturalHeight || 0;
-    const maxSide = 220;
-    const scale = w > maxSide || h > maxSide ? maxSide / Math.max(w, h) : 1;
-    const tw = Math.max(1, Math.round(w * scale));
-    const th = Math.max(1, Math.round(h * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = tw;
-    canvas.height = th;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(img, 0, 0, tw, th);
-    return {
-      previewUrl: canvas.toDataURL('image/jpeg', 0.72),
-      dims: w > 0 && h > 0 ? `${w} × ${h}` : formatFileSizeLabel(file.size),
-    };
-  } catch {
-    return null;
-  } finally {
-    URL.revokeObjectURL(objUrl);
-  }
 }
 
 interface TimelineSandboxProps {
@@ -148,12 +121,18 @@ export function TimelineSandbox({
   const [pendingImages, setPendingImages] = useState<PendingBatchItem[]>([]);
   const [batchOverrideDate, setBatchOverrideDate] = useState('');
   const [prepStatus, setPrepStatus] = useState('');
+  const [skippedDupNotice, setSkippedDupNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [processing, setProcessing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploadStatus, setUploadStatus] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [knownHashes, setKnownHashes] = useState<Record<string, string>>({});
+  const [gridCols, setGridCols] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth >= 640 ? 4 : 3
+  );
+  const [storyCols, setStoryCols] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth >= 768 ? 2 : 1
+  );
 
   useEffect(() => {
     if (isOpen) {
@@ -175,29 +154,21 @@ export function TimelineSandbox({
   }, [entries.length]);
 
   useEffect(() => {
-    let active = true;
-    entries.forEach((entry) => {
-      if (entry.pHash && !knownHashes[entry.id]) {
-        setKnownHashes((prev) => ({ ...prev, [entry.id]: entry.pHash! }));
-        return;
-      }
-      if (
-        entry.imageUrl &&
-        !isVideoMediaRef(entry.imageUrl, entry.mediaType) &&
-        !entry.imageUrl.startsWith('idb:') &&
-        !knownHashes[entry.id]
-      ) {
-        computeImageDHash(entry.imageUrl)
-          .then((h) => {
-            if (active) setKnownHashes((prev) => ({ ...prev, [entry.id]: h }));
-          })
-          .catch(() => {});
-      }
-    });
-    return () => {
-      active = false;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const smMq = window.matchMedia('(min-width: 640px)');
+    const mdMq = window.matchMedia('(min-width: 768px)');
+    const updateCols = () => {
+      setGridCols(smMq.matches ? 4 : 3);
+      setStoryCols(mdMq.matches ? 2 : 1);
     };
-  }, [entries, knownHashes]);
+    updateCols();
+    smMq.addEventListener?.('change', updateCols);
+    mdMq.addEventListener?.('change', updateCols);
+    return () => {
+      smMq.removeEventListener?.('change', updateCols);
+      mdMq.removeEventListener?.('change', updateCols);
+    };
+  }, []);
 
   const monthOptions = useMemo(() => {
     const map = new Map<string, { key: string; label: string; count: number }>();
@@ -230,9 +201,9 @@ export function TimelineSandbox({
   }, [entries, timeScope, selectedMonth, tagFilter]);
 
   const groupedByMonth = useMemo(() => {
-    const groups: { key: string; label: string; items: { entry: TimelineEntry; flatIdx: number }[] }[] = [];
-    const map = new Map<string, { key: string; label: string; items: { entry: TimelineEntry; flatIdx: number }[] }>();
-    filteredEntries.forEach((entry, flatIdx) => {
+    const groups: { key: string; label: string; items: TimelineEntry[] }[] = [];
+    const map = new Map<string, { key: string; label: string; items: TimelineEntry[] }>();
+    filteredEntries.forEach((entry) => {
       const key = formatMonthKey(entry.date);
       let grp = map.get(key);
       if (!grp) {
@@ -240,10 +211,35 @@ export function TimelineSandbox({
         map.set(key, grp);
         groups.push(grp);
       }
-      grp.items.push({ entry, flatIdx });
+      grp.items.push(entry);
     });
     return groups;
   }, [filteredEntries]);
+
+  type VirtualGridRow =
+    | { kind: 'header'; key: string; label: string; count: number; isFirstGroup: boolean }
+    | { kind: 'tiles'; key: string; items: TimelineEntry[] };
+
+  const virtualGridRows = useMemo<VirtualGridRow[]>(() => {
+    const rows: VirtualGridRow[] = [];
+    groupedByMonth.forEach((group, groupIdx) => {
+      rows.push({
+        kind: 'header',
+        key: `hdr:${group.key}`,
+        label: group.label,
+        count: group.items.length,
+        isFirstGroup: groupIdx === 0,
+      });
+      for (let i = 0; i < group.items.length; i += gridCols) {
+        rows.push({
+          kind: 'tiles',
+          key: `row:${group.key}:${i}`,
+          items: group.items.slice(i, i + gridCols),
+        });
+      }
+    });
+    return rows;
+  }, [groupedByMonth, gridCols]);
 
   const activeLightboxIdx = useMemo(() => {
     if (!lightboxEntryId) return null;
@@ -277,27 +273,53 @@ export function TimelineSandbox({
         : ''
     );
     setProcessing(true);
+    setSkippedDupNotice('');
     try {
+      const existingExactSet = new Set(entries.map((item) => item.fileHash).filter(Boolean) as string[]);
+      const seenExactHashes = new Set<string>(
+        pendingImages.map((item) => item.fileHash).filter(Boolean)
+      );
+      const batchVisualHashes: { title: string; pHash: string }[] = pendingImages
+        .filter((item) => item.kind === 'image' && item.hash)
+        .map((item) => ({ title: `${item.captureDate} 队列照片`, pHash: item.hash }));
+
       const batch: PendingBatchItem[] = [];
+      let skippedExactCount = 0;
+
       for (let idx = 0; idx < slice.length; idx++) {
         const file = slice[idx];
-        setPrepStatus(`正在读取第 ${idx + 1}/${slice.length} 项拍摄时间…`);
+        setPrepStatus(`正在检测去重与拍摄时间 (${idx + 1}/${slice.length})…`);
         const isVideo =
           file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
         const sizeKB = Math.max(1, Math.round(file.size / 1024));
-        const meta = await extractMediaCaptureDateTime(file);
+        const [fileHash, meta] = await Promise.all([
+          computeFastFileHash(file).catch(() => ''),
+          extractMediaCaptureDateTime(file),
+        ]);
+
+        if (fileHash && (existingExactSet.has(fileHash) || seenExactHashes.has(fileHash))) {
+          skippedExactCount += 1;
+          continue;
+        }
+        if (fileHash) {
+          seenExactHashes.add(fileHash);
+        }
+
         const uid = `pending-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
 
         if (isVideo) {
-          const objUrl = URL.createObjectURL(file);
+          const posterBlob = await createVideoPosterBlob(file, 720, 0.82);
+          const previewUrl = posterBlob ? URL.createObjectURL(posterBlob) : '';
           batch.push({
             uid,
             kind: 'video',
             rawFile: file,
-            previewUrl: objUrl,
+            thumbBlob: posterBlob,
+            previewUrl,
             origSizeKB: sizeKB,
             imageDims: `视频 · ${formatFileSizeLabel(file.size)}`,
             hash: '',
+            fileHash,
             captureDate: meta.date,
             captureTime: meta.time,
             timeSource: meta.source,
@@ -306,53 +328,66 @@ export function TimelineSandbox({
           continue;
         }
 
-        const thumb = await createLightweightPreviewThumb(file);
-        const previewUrl = thumb?.previewUrl || URL.createObjectURL(file);
+        const prepped = await prepareImageInBackground(file, 720, 0.82, true);
+        const previewUrl = prepped ? URL.createObjectURL(prepped.blob) : URL.createObjectURL(file);
         const imageDims =
-          file.size >= RAW_AUTO_THRESHOLD_BYTES
-            ? `原图 · ${formatFileSizeLabel(file.size)}`
-            : thumb?.dims || formatFileSizeLabel(file.size);
+          prepped && prepped.width > 0
+            ? `${prepped.width} × ${prepped.height}`
+            : formatFileSizeLabel(file.size);
 
-        let hash = '';
+        const hash = prepped?.pHash || '';
         let best: { title: string; similarity: number } | null = null;
-        try {
-          if (thumb?.previewUrl || file.size <= 35 * 1024 * 1024) {
-            hash = await computeImageDHash(previewUrl);
-            for (const entry of entries) {
-              const existingHash = entry.pHash || knownHashes[entry.id];
-              if (!existingHash) continue;
-              const sim = dHashSimilarityPercent(hash, existingHash);
-              if (sim >= 82 && (!best || sim > best.similarity)) {
-                best = { title: entry.title, similarity: sim };
-              }
+        if (hash) {
+          for (const entry of entries) {
+            const existingHash = entry.pHash;
+            if (!existingHash) continue;
+            const sim = dHashSimilarityPercent(hash, existingHash);
+            if (sim >= 82 && (!best || sim > best.similarity)) {
+              best = { title: entry.title, similarity: sim };
             }
           }
-        } catch {
-          hash = '';
+          for (const peer of batchVisualHashes) {
+            const sim = dHashSimilarityPercent(hash, peer.pHash);
+            if (sim >= 82 && (!best || sim > best.similarity)) {
+              best = { title: peer.title, similarity: sim };
+            }
+          }
+          batchVisualHashes.push({ title: `${meta.date} 待传图`, pHash: hash });
         }
 
         batch.push({
           uid,
           kind: 'image',
           rawFile: file,
+          thumbBlob: prepped?.blob ?? null,
           previewUrl,
           origSizeKB: sizeKB,
           imageDims,
           hash,
+          fileHash,
           captureDate: meta.date,
           captureTime: meta.time,
           timeSource: meta.source,
           duplicateMatch: best,
         });
       }
-      setPendingImages((prev) =>
-        [...prev, ...batch]
-          .slice(0, MAX_BATCH_FILES)
-          .sort((a, b) => {
-            const dc = b.captureDate.localeCompare(a.captureDate);
-            return dc !== 0 ? dc : b.captureTime.localeCompare(a.captureTime);
-          })
-      );
+
+      if (skippedExactCount > 0) {
+        setSkippedDupNotice(
+          `已自动过滤 ${skippedExactCount} 份完全相同的重复照片或视频（已在相册或本次队列中）`
+        );
+      }
+
+      if (batch.length > 0) {
+        setPendingImages((prev) =>
+          [...prev, ...batch]
+            .slice(0, MAX_BATCH_FILES)
+            .sort((a, b) => {
+              const dc = b.captureDate.localeCompare(a.captureDate);
+              return dc !== 0 ? dc : b.captureTime.localeCompare(a.captureTime);
+            })
+        );
+      }
     } catch {
       setErrorMsg('媒体文件读取失败，建议勾选「保留原图直传」后重试。');
     } finally {
@@ -399,89 +434,143 @@ export function TimelineSandbox({
         });
       } else {
         const queue = [...pendingImages];
-        for (let i = 0; i < queue.length; i++) {
-          const item = queue[i];
-          const id = `tl-${Date.now()}-${i}`;
-          const itemDate = item.captureDate || getTodayLocalStr();
-          const itemTime = item.captureTime || nowHHMM();
-          const itemMonthLabel = formatMonthLabel(itemDate);
-          const itemAgeTag = birthDate
-            ? computeBabyAgeTag(birthDate, itemDate)
-            : ageTag.trim() || defaultAgeLabel;
-          const itemTitle = customBaseTitle
-            ? queue.length > 1
-              ? `${customBaseTitle} (${i + 1}/${queue.length})`
-              : customBaseTitle
-            : `${itemAgeTag}${item.kind === 'video' ? '小视频' : '日常'}`;
+        const total = queue.length;
+        const progressArr = new Array<number>(total).fill(0);
+        let nextIndex = 0;
+        let completedCount = 0;
+        let abortedError: unknown = null;
 
-          const shouldUseRaw =
-            item.kind === 'video' || keepOriginal || item.rawFile.size >= RAW_AUTO_THRESHOLD_BYTES;
+        const updateAggregateProgress = (idx: number, pct: number, label: string) => {
+          progressArr[idx] = pct;
+          const sum = progressArr.reduce((acc, v) => acc + v, 0);
+          setUploadProgress(Math.min(100, Math.round(sum / total)));
+          setUploadStatus(label);
+        };
 
-          if (shouldUseRaw) {
-            setUploadStatus(`正在上传第 ${i + 1}/${queue.length} 项（原件直传）…`);
-            const saved = await saveMediaFile(id, item.rawFile, setUploadProgress);
-            onAddEntry({
-              id,
-              date: itemDate,
-              time: itemTime,
-              monthLabel: itemMonthLabel,
-              ageTag: itemAgeTag,
-              title: itemTitle,
-              note:
-                note.trim() ||
-                (saved.mediaKind === 'video'
-                  ? '成长视频片段，直存于小米家庭主机硬盘。'
-                  : '原图无损直传保留完整画质，安放于小米家庭主机。'),
-              imageUrl: saved.ref,
-              imageAlt: itemTitle,
-              mediaType: saved.mediaKind,
-              mediaMime: saved.mime,
-              exifStripped: false,
-              originalSizeKB: item.origSizeKB,
-              encryptedSizeKB: item.origSizeKB,
-              tags: saved.mediaKind === 'video' ? ['视频'] : ['原图'],
-              pHash: item.hash || undefined,
-              hearts: 0,
-              deviceId: 'local-browser',
-            });
-          } else {
-            setUploadStatus(`正在脱敏并保存第 ${i + 1}/${queue.length} 项…`);
-            setUploadProgress(Math.round(((i + 0.5) / queue.length) * 100));
-            const cleaned = await stripImageExifLocally(item.rawFile);
-            const mediaRef = await saveMediaDataUrl(id, cleaned.dataUrl);
-            onAddEntry({
-              id,
-              date: itemDate,
-              time: itemTime,
-              monthLabel: itemMonthLabel,
-              ageTag: itemAgeTag,
-              title: itemTitle,
-              note: note.trim() || '已在本地抹除定位信息，并按拍摄时间归入时间线。',
-              imageUrl: mediaRef,
-              imageAlt: itemTitle,
-              mediaType: 'image',
-              mediaMime: 'image/jpeg',
-              exifStripped: true,
-              originalSizeKB: cleaned.originalSizeKB,
-              encryptedSizeKB: Math.round(cleaned.cleanedSizeKB * 1.006) + 2,
-              tags: ['日常'],
-              pHash: item.hash || undefined,
-              hearts: 0,
-              deviceId: 'local-browser',
-            });
+        const runWorker = async () => {
+          while (!abortedError) {
+            const i = nextIndex++;
+            if (i >= total) return;
+            const item = queue[i];
+            const id = `tl-${Date.now()}-${i}`;
+            const itemDate = item.captureDate || getTodayLocalStr();
+            const itemTime = item.captureTime || nowHHMM();
+            const itemMonthLabel = formatMonthLabel(itemDate);
+            const itemAgeTag = birthDate
+              ? computeBabyAgeTag(birthDate, itemDate)
+              : ageTag.trim() || defaultAgeLabel;
+            const itemTitle = customBaseTitle
+              ? total > 1
+                ? `${customBaseTitle} (${i + 1}/${total})`
+                : customBaseTitle
+              : `${itemAgeTag}${item.kind === 'video' ? '小视频' : '日常'}`;
+
+            const shouldUseRaw =
+              item.kind === 'video' || keepOriginal || item.rawFile.size >= RAW_AUTO_THRESHOLD_BYTES;
+
+            if (shouldUseRaw) {
+              updateAggregateProgress(
+                i,
+                5,
+                `正在并发上传（已完成 ${completedCount}/${total} 项）…`
+              );
+              const saved = await saveMediaFile(
+                id,
+                item.rawFile,
+                (pct) =>
+                  updateAggregateProgress(
+                    i,
+                    pct,
+                    `正在并发上传（已完成 ${completedCount}/${total} 项）…`
+                  ),
+                item.thumbBlob
+              );
+              onAddEntry({
+                id,
+                date: itemDate,
+                time: itemTime,
+                monthLabel: itemMonthLabel,
+                ageTag: itemAgeTag,
+                title: itemTitle,
+                note:
+                  note.trim() ||
+                  (saved.mediaKind === 'video'
+                    ? '成长视频片段，直存于小米家庭主机硬盘。'
+                    : '原图无损直传保留完整画质，安放于小米家庭主机。'),
+                imageUrl: saved.ref,
+                thumbUrl: saved.thumbRef,
+                imageAlt: itemTitle,
+                mediaType: saved.mediaKind,
+                mediaMime: saved.mime,
+                exifStripped: false,
+                originalSizeKB: item.origSizeKB,
+                encryptedSizeKB: item.origSizeKB,
+                tags: saved.mediaKind === 'video' ? ['视频'] : ['原图'],
+                pHash: item.hash || undefined,
+                fileHash: item.fileHash || undefined,
+                hearts: 0,
+                deviceId: 'local-browser',
+              });
+            } else {
+              updateAggregateProgress(
+                i,
+                40,
+                `正在处理并上传（已完成 ${completedCount}/${total} 项）…`
+              );
+              const cleaned = await stripImageExifLocally(item.rawFile);
+              const mediaRef = await saveMediaDataUrl(id, cleaned.dataUrl);
+              onAddEntry({
+                id,
+                date: itemDate,
+                time: itemTime,
+                monthLabel: itemMonthLabel,
+                ageTag: itemAgeTag,
+                title: itemTitle,
+                note: note.trim() || '已在本地抹除定位信息，并按拍摄时间归入时间线。',
+                imageUrl: mediaRef,
+                imageAlt: itemTitle,
+                mediaType: 'image',
+                mediaMime: 'image/jpeg',
+                exifStripped: true,
+                originalSizeKB: cleaned.originalSizeKB,
+                encryptedSizeKB: Math.round(cleaned.cleanedSizeKB * 1.006) + 2,
+                tags: ['日常'],
+                pHash: item.hash || undefined,
+                fileHash: item.fileHash || undefined,
+                hearts: 0,
+                deviceId: 'local-browser',
+              });
+            }
+
+            completedCount += 1;
+            updateAggregateProgress(
+              i,
+              100,
+              `已完成 ${completedCount}/${total} 项上传…`
+            );
+            if (item.previewUrl.startsWith('blob:')) {
+              URL.revokeObjectURL(item.previewUrl);
+            }
+            setPendingImages((prev) => prev.filter((p) => p.uid !== item.uid));
           }
+        };
 
-          if (item.previewUrl.startsWith('blob:')) {
-            URL.revokeObjectURL(item.previewUrl);
-          }
-          setPendingImages((prev) => prev.filter((p) => p.uid !== item.uid));
-        }
+        const workerCount = total > 1 ? Math.min(2, total) : 1;
+        await Promise.all(
+          Array.from({ length: workerCount }, () =>
+            runWorker().catch((err) => {
+              if (!abortedError) abortedError = err;
+            })
+          )
+        );
+        if (abortedError) throw abortedError;
       }
 
       setTitle('');
       setNote('');
       setBatchOverrideDate('');
       setPendingImages([]);
+      setSkippedDupNotice('');
       setUploadStatus('');
       setUploadProgress(0);
       setErrorMsg('');
@@ -498,6 +587,13 @@ export function TimelineSandbox({
   }
 
   const [leadEntry, ...restEntries] = filteredEntries;
+  const storyRows = useMemo(() => {
+    const rows: TimelineEntry[][] = [];
+    for (let i = 0; i < restEntries.length; i += storyCols) {
+      rows.push(restEntries.slice(i, i + storyCols));
+    }
+    return rows;
+  }, [restEntries, storyCols]);
 
   return (
     <div className="space-y-6 sm:space-y-8">
@@ -639,21 +735,36 @@ export function TimelineSandbox({
           </button>
         </div>
       ) : viewMode === 'grid' ? (
-        /* iPhone / Xiaomi Gallery style compact month-grouped photo grid */
-        <div className="space-y-8">
-          {groupedByMonth.map((group) => (
-            <section key={group.key} className="space-y-2.5">
-              <div className="sticky top-24 sm:top-16 z-20 bg-[var(--canvas)]/92 backdrop-blur-sm py-1.5 flex items-baseline justify-between">
-                <h3 className="font-serif text-base sm:text-lg text-[var(--ink)]">
-                  {group.label}
-                </h3>
-                <span className="text-xs text-[var(--ink-muted)] tabular-nums">
-                  {group.items.length} 张
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 sm:grid-cols-4 gap-1 sm:gap-1.5">
-                {group.items.map(({ entry }) => (
+        /* Windowed virtualized month-grouped photo grid (constant DOM node count even for 10,000+ photos) */
+        <VirtualFixedRowList
+          rows={virtualGridRows}
+          getRowKey={(row) => row.key}
+          getRowHeight={(row, containerWidth, viewportWidth) => {
+            if (row.kind === 'header') {
+              return row.isFirstGroup ? 44 : 68;
+            }
+            const gap = viewportWidth >= 640 ? 6 : 4;
+            const tile = Math.max(72, Math.floor((containerWidth - gap * (gridCols - 1)) / gridCols));
+            return tile + gap;
+          }}
+          renderRow={(row) => {
+            if (row.kind === 'header') {
+              return (
+                <div
+                  className={`${
+                    row.isFirstGroup ? '' : 'pt-6 '
+                  }pb-2.5 bg-[var(--canvas)]/96 border-b border-[var(--border)]/45 mb-2.5 flex items-baseline justify-between`}
+                >
+                  <h3 className="font-serif text-base sm:text-lg text-[var(--ink)]">{row.label}</h3>
+                  <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                    {row.count} 张
+                  </span>
+                </div>
+              );
+            }
+            return (
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-1 sm:gap-1.5 mb-1 sm:mb-1.5">
+                {row.items.map((entry) => (
                   <button
                     key={entry.id}
                     type="button"
@@ -663,10 +774,11 @@ export function TimelineSandbox({
                   >
                     <SafeImage
                       src={entry.imageUrl}
+                      thumbSrc={entry.thumbUrl}
                       alt={entry.imageAlt || entry.title}
                       mediaType={entry.mediaType}
                       compact
-                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      className="w-full h-full object-cover md:transition-transform md:duration-300 md:group-hover:scale-[1.03]"
                       fallbackTitle={entry.title}
                     />
                     <div className="absolute inset-x-0 bottom-0 p-1.5 sm:p-2 bg-gradient-to-t from-black/75 via-black/35 to-transparent flex items-end justify-between gap-1">
@@ -684,19 +796,20 @@ export function TimelineSandbox({
                   </button>
                 ))}
               </div>
-            </section>
-          ))}
-        </div>
+            );
+          }}
+        />
       ) : (
-        /* Editorial story mode (click photo to open fullscreen lightbox) */
+        /* Editorial story mode with variable-height sliding-window virtualization */
         <div className="space-y-10 sm:space-y-16">
           {leadEntry && (
-            <article className="group grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-12 items-center">
+            <article className="cv-card group grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-12 items-center">
               {leadEntry.imageUrl &&
                 (isVideoMediaRef(leadEntry.imageUrl, leadEntry.mediaType) ? (
                   <div className="relative lg:col-span-7 aspect-[4/3] rounded-2xl overflow-hidden bg-black">
                     <SafeImage
                       src={leadEntry.imageUrl}
+                      thumbSrc={leadEntry.thumbUrl}
                       alt={leadEntry.imageAlt || leadEntry.title}
                       mediaType="video"
                       className="w-full h-full object-contain"
@@ -719,9 +832,10 @@ export function TimelineSandbox({
                   >
                     <SafeImage
                       src={leadEntry.imageUrl}
+                      thumbSrc={leadEntry.thumbUrl}
                       alt={leadEntry.imageAlt || leadEntry.title}
                       mediaType={leadEntry.mediaType}
-                      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.015]"
+                      className="w-full h-full object-cover md:transition-transform md:duration-500 md:group-hover:scale-[1.015]"
                       fallbackTitle={leadEntry.title}
                     />
                   </button>
@@ -792,84 +906,98 @@ export function TimelineSandbox({
             </article>
           )}
 
-          {restEntries.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-10 lg:gap-12 pt-10 border-t border-[var(--border)]">
-              {restEntries.map((entry) => (
-                <article key={entry.id} className="group space-y-4">
-                  {entry.imageUrl &&
-                    (isVideoMediaRef(entry.imageUrl, entry.mediaType) ? (
-                      <div className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-black">
-                        <SafeImage
-                          src={entry.imageUrl}
-                          alt={entry.imageAlt || entry.title}
-                          mediaType="video"
-                          className="w-full h-full object-contain"
-                          fallbackTitle={entry.title}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setLightboxEntryId(entry.id)}
-                          aria-label={`全屏观看 ${entry.title}`}
-                          className="absolute top-3 right-3 p-2 rounded-full bg-black/60 text-white hover:bg-black/80 cursor-pointer"
-                        >
-                          <Maximize2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setLightboxEntryId(entry.id)}
-                        className="aspect-[4/3] rounded-2xl overflow-hidden bg-[var(--surface-muted)] cursor-zoom-in block w-full"
-                      >
-                        <SafeImage
-                          src={entry.imageUrl}
-                          alt={entry.imageAlt || entry.title}
-                          mediaType={entry.mediaType}
-                          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.02]"
-                          fallbackTitle={entry.title}
-                        />
-                      </button>
+          {storyRows.length > 0 && (
+            <div className="pt-10 border-t border-[var(--border)]">
+              <VirtualVariableList
+                items={storyRows}
+                getKey={(row) => row.map((item) => item.id).join(':')}
+                estimatedItemHeight={420}
+                gapY={44}
+                overscanPx={1100}
+                directRenderThreshold={8}
+                renderItem={(row) => (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-10 lg:gap-12">
+                    {row.map((entry) => (
+                      <article key={entry.id} className="cv-card group space-y-4">
+                        {entry.imageUrl &&
+                          (isVideoMediaRef(entry.imageUrl, entry.mediaType) ? (
+                            <div className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-black">
+                              <SafeImage
+                                src={entry.imageUrl}
+                                thumbSrc={entry.thumbUrl}
+                                alt={entry.imageAlt || entry.title}
+                                mediaType="video"
+                                className="w-full h-full object-contain"
+                                fallbackTitle={entry.title}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setLightboxEntryId(entry.id)}
+                                aria-label={`全屏观看 ${entry.title}`}
+                                className="absolute top-3 right-3 p-2 rounded-full bg-black/60 text-white hover:bg-black/80 cursor-pointer"
+                              >
+                                <Maximize2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setLightboxEntryId(entry.id)}
+                              className="aspect-[4/3] rounded-2xl overflow-hidden bg-[var(--surface-muted)] cursor-zoom-in block w-full"
+                            >
+                              <SafeImage
+                                src={entry.imageUrl}
+                                thumbSrc={entry.thumbUrl}
+                                alt={entry.imageAlt || entry.title}
+                                mediaType={entry.mediaType}
+                                className="w-full h-full object-cover md:transition-transform md:duration-500 md:group-hover:scale-[1.02]"
+                                fallbackTitle={entry.title}
+                              />
+                            </button>
+                          ))}
+
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-4">
+                            <p className="text-xs tracking-wider text-[var(--ink-muted)] tabular-nums">
+                              {entry.ageTag} · {formatEntryDateTime(entry.date, entry.time)}
+                            </p>
+                            <div className="flex items-center gap-1">
+                              {canWrite && onUpdateEntry && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingEntry(entry)}
+                                  aria-label={`编辑 ${entry.title}`}
+                                  className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink)] transition-opacity cursor-pointer opacity-60 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                                >
+                                  <PencilLine className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteEntry(entry.id)}
+                                  aria-label={`删除 ${entry.title}`}
+                                  className="p-1.5 -mr-1.5 text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity cursor-pointer opacity-60 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <h4 className="font-serif text-xl sm:text-2xl leading-snug text-[var(--ink)]">
+                            {entry.title}
+                          </h4>
+
+                          <p className="text-[14.5px] leading-[1.82] text-[var(--ink-secondary)] line-clamp-3">
+                            {entry.note}
+                          </p>
+                        </div>
+                      </article>
                     ))}
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-4">
-                      <p className="text-xs tracking-wider text-[var(--ink-muted)] tabular-nums">
-                        {entry.ageTag} · {formatEntryDateTime(entry.date, entry.time)}
-                      </p>
-                      <div className="flex items-center gap-1">
-                        {canWrite && onUpdateEntry && (
-                          <button
-                            type="button"
-                            onClick={() => setEditingEntry(entry)}
-                            aria-label={`编辑 ${entry.title}`}
-                            className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink)] transition-opacity cursor-pointer opacity-60 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
-                          >
-                            <PencilLine className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => onDeleteEntry(entry.id)}
-                            aria-label={`删除 ${entry.title}`}
-                            className="p-1.5 -mr-1.5 text-[var(--ink-muted)] hover:text-[var(--danger)] transition-opacity cursor-pointer opacity-60 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <h4 className="font-serif text-xl sm:text-2xl leading-snug text-[var(--ink)]">
-                      {entry.title}
-                    </h4>
-
-                    <p className="text-[14.5px] leading-[1.82] text-[var(--ink-secondary)] line-clamp-3">
-                      {entry.note}
-                    </p>
                   </div>
-                </article>
-              ))}
+                )}
+              />
             </div>
           )}
         </div>
@@ -1005,19 +1133,16 @@ export function TimelineSandbox({
                           className="flex items-center gap-2.5 p-2 rounded-xl bg-[var(--canvas)] border border-[var(--border)]"
                         >
                           <div className="relative w-14 h-14 rounded-lg overflow-hidden bg-[var(--surface-muted)] shrink-0">
-                            {img.kind === 'video' ? (
-                              <video
-                                src={img.previewUrl}
-                                muted
-                                playsInline
-                                className="w-full h-full object-cover bg-black"
-                              />
-                            ) : (
+                            {img.previewUrl ? (
                               <img
                                 src={img.previewUrl}
                                 alt="待上传"
                                 className="w-full h-full object-cover"
                               />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center bg-black/85 text-white">
+                                <Film className="w-4 h-4" />
+                              </div>
                             )}
                             {img.kind === 'video' && (
                               <span className="absolute left-1 bottom-1 px-1 rounded bg-black/70 text-[9px] text-white">
@@ -1094,14 +1219,44 @@ export function TimelineSandbox({
                     </p>
                   )}
                   {pendingImages.some((p) => p.duplicateMatch) && (
-                    <p className="flex items-start gap-1.5 p-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-xs">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>
-                        检测到与已有照片高度相似，可能为连拍重复图（{pendingImages.find((p) => p.duplicateMatch)?.duplicateMatch?.similarity}%）
-                      </span>
-                    </p>
+                    <div className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-xs">
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          检测到 {pendingImages.filter((p) => p.duplicateMatch).length} 张高度相似照片（最高{' '}
+                          {Math.max(
+                            ...pendingImages.map((p) => p.duplicateMatch?.similarity ?? 0)
+                          )}
+                          %），可能为连拍重复图
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          setPendingImages((prev) => {
+                            prev.forEach((p) => {
+                              if (p.duplicateMatch && p.previewUrl.startsWith('blob:')) {
+                                URL.revokeObjectURL(p.previewUrl);
+                              }
+                            });
+                            return prev.filter((p) => !p.duplicateMatch);
+                          });
+                        }}
+                        className="shrink-0 px-2 py-0.5 rounded bg-[var(--surface)] text-[var(--warn)] font-medium hover:opacity-85 cursor-pointer"
+                      >
+                        一键移除相似图
+                      </button>
+                    </div>
                   )}
                 </div>
+              )}
+
+              {skippedDupNotice && (
+                <p className="flex items-start gap-1.5 p-2.5 rounded-lg bg-[#e6f1ee] dark:bg-[#1a2c27] text-[#21574b] dark:text-[#8fd0bf] text-xs">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{skippedDupNotice}</span>
+                </p>
               )}
 
               <div className="space-y-2.5">

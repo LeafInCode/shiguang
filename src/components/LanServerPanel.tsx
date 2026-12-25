@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   CheckCircle2,
+  Clock3,
   Database,
   Download,
   HardDriveUpload,
@@ -36,6 +37,7 @@ interface LanServerPanelProps {
   onPushAll: () => Promise<void>;
   onPullAll: () => Promise<void>;
   onMigratePhotos: () => Promise<void>;
+  onCalibrateLegacyMedia?: () => Promise<void>;
   onRefreshStatus: () => Promise<void>;
 }
 
@@ -220,6 +222,17 @@ export function LanServerPanel(props: LanServerPanelProps) {
             >
               <HardDriveUpload className="w-3.5 h-3.5" />
               <span>把 {props.pendingLocalPhotoCount} 份离线影像存进主机硬盘</span>
+            </button>
+          )}
+          {props.onCalibrateLegacyMedia && (
+            <button
+              type="button"
+              disabled={props.busy}
+              onClick={() => void props.onCalibrateLegacyMedia?.()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--surface-muted)] text-[var(--ink)] text-xs font-medium hover:opacity-85 cursor-pointer disabled:opacity-50"
+            >
+              <Clock3 className="w-3.5 h-3.5" />
+              <span>校准老原图与视频拍摄时间</span>
             </button>
           )}
           {props.lastSyncedAt && (

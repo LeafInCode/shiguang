@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { after, before, describe, it } from 'node:test';
 import { createApiApp } from '../server.ts';
@@ -19,7 +20,12 @@ import {
 import {
   parseJpegExifTimestamp,
   parseMp4CreationTimestamp,
+  parseMp4CreationTimestampFromReader,
 } from '../src/utils/mediaMetadata.ts';
+import {
+  computeFastFileHash,
+  computeFastFileHashFromParts,
+} from '../src/utils/vaultCrypto.ts';
 
 function localDateDaysAgo(days: number): string {
   const d = new Date(Date.now() - days * 86400000);
@@ -156,6 +162,50 @@ describe('Media Capture Timestamp Extraction & Timeline Ordering', () => {
     const expectedHH = String(targetUtc.getHours()).padStart(2, '0');
     const expectedMM = String(targetUtc.getMinutes()).padStart(2, '0');
     assert.equal(parsed.time, `${expectedHH}:${expectedMM}`);
+
+    // Verify Range-style async slice reader produces identical result with zero wasted full-file download
+    let sliceCalls = 0;
+    const rangedParsed = await parseMp4CreationTimestampFromReader({
+      size: buf.length,
+      readSlice: async (start, end) => {
+        sliceCalls += 1;
+        return buf.subarray(start, end).buffer.slice(
+          buf.subarray(start, end).byteOffset,
+          buf.subarray(start, end).byteOffset + (end - start)
+        );
+      },
+    });
+    assert.deepEqual(rangedParsed, parsed);
+    assert.ok(sliceCalls >= 3 && sliceCalls <= 5);
+  });
+
+  it('computes deterministic fast file hashes for large files and detects middle-byte changes', async () => {
+    const size = 250 * 1024;
+    const rawA = Buffer.alloc(size, 0x3a);
+    rawA.write('head-marker', 0, 'ascii');
+    rawA.write('mid-marker', Math.floor(size / 2), 'ascii');
+    rawA.write('tail-marker', size - 32, 'ascii');
+
+    const rawB = Buffer.from(rawA);
+    const hashA1 = await computeFastFileHash(new Blob([rawA]));
+    const hashA2 = await computeFastFileHash(new Blob([rawB]));
+    assert.equal(hashA1, hashA2);
+
+    // Identical head+tail but single byte altered in the middle -> must yield distinct fingerprint
+    rawB[Math.floor(size / 2)] ^= 0xff;
+    const hashChanged = await computeFastFileHash(new Blob([rawB]));
+    assert.notEqual(hashA1, hashChanged);
+
+    // Equivalent parts calculation used during HTTP 206 Range backfill must match Blob slice hash
+    const chunk = 65536;
+    const midStart = Math.floor(size / 2) - Math.floor(chunk / 2);
+    const tailStart = size - chunk;
+    const manualHash = computeFastFileHashFromParts(size, [
+      new Uint8Array(rawA.subarray(0, chunk)),
+      new Uint8Array(rawA.subarray(midStart, midStart + chunk)),
+      new Uint8Array(rawA.subarray(tailStart, size)),
+    ]);
+    assert.equal(manualHash, hashA1);
   });
 
   it('computes dynamic baby age tags and sorts same-day timeline entries by time descending', () => {
@@ -255,6 +305,14 @@ describe('LocalVaultDb Security, Streaming Media & Elder Interaction', () => {
       }),
       /不支持的文件格式/
     );
+
+    const thumbBuf = makeFakeJpeg(4096);
+    const thumbSaved = db.saveMediaThumbFromBuffer(jpegRec.id, thumbBuf);
+    assert.equal(thumbSaved.mime, 'image/jpeg');
+    const thumbFound = db.getMediaThumb(jpegRec.id);
+    assert.ok(thumbFound && thumbFound.sizeBytes === thumbBuf.length);
+    assert.equal(db.deleteMedia(jpegRec.id), true);
+    assert.equal(db.getMediaThumb(jpegRec.id), null);
   });
 
   it('updates elder hearts and family notes atomically with audit trail', () => {
@@ -453,6 +511,36 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     assert.equal(dlRes.status, 200);
     assert.match(dlRes.headers.get('content-disposition') || '', /^attachment; filename="/);
 
+    // 4c. Admin uploads lightweight companion thumbnail & Elder reads it with immutable HTTP cache
+    const thumbJpeg = makeFakeJpeg(2048);
+    const putThumbRes = await fetch(`${baseUrl}${photoMeta.url}/thumb`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'image/jpeg',
+      },
+      body: new Uint8Array(thumbJpeg),
+    });
+    assert.equal(putThumbRes.status, 200);
+
+    const getThumbRes = await fetch(
+      `${baseUrl}${photoMeta.url}/thumb?mt=${encodeURIComponent(elderAuth.mediaTicket)}`
+    );
+    assert.equal(getThumbRes.status, 200);
+    assert.match(getThumbRes.headers.get('cache-control') || '', /immutable/);
+    const fetchedThumb = Buffer.from(await getThumbRes.arrayBuffer());
+    assert.equal(fetchedThumb.length, thumbJpeg.length);
+
+    const elderPutThumb = await fetch(`${baseUrl}${photoMeta.url}/thumb`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${elderAuth.token}`,
+        'Content-Type': 'image/jpeg',
+      },
+      body: new Uint8Array(thumbJpeg),
+    });
+    assert.equal(elderPutThumb.status, 403);
+
     // Elder can read state (receiving fresh mediaTicket) & post warm family note, CANNOT mutate collections or upload/delete media
     const elderStateRes = await fetch(`${baseUrl}/api/state`, {
       headers: { Authorization: `Bearer ${elderAuth.token}` },
@@ -643,6 +731,178 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     };
     assert.equal(b2StateAfterClear.collections.activeTimer?.value, null);
 
+    // 5b. Version-vector endpoint & selective ?keys= pull + gzip compression check
+    const versionsRes = await fetch(`${baseUrl}/api/state/versions`, {
+      headers: { Cookie: b2Cookie },
+    });
+    assert.equal(versionsRes.status, 200);
+    const versionsJson = (await versionsRes.json()) as {
+      versions: Record<string, number>;
+      mediaTicket?: string;
+    };
+    assert.ok(versionsJson.versions.careLogs >= 1);
+    assert.equal(versionsJson.versions.activeTimer, 2);
+
+    const selectiveRes = await fetch(`${baseUrl}/api/state?keys=careLogs,activeTimer`, {
+      headers: { Cookie: b2Cookie, 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(selectiveRes.status, 200);
+    const selectiveJson = (await selectiveRes.json()) as {
+      collections: Record<string, { value: unknown; version: number }>;
+    };
+    assert.ok(selectiveJson.collections.careLogs);
+    assert.ok(selectiveJson.collections.activeTimer);
+    assert.equal(selectiveJson.collections.profile, undefined);
+    assert.equal(selectiveJson.collections.timeline, undefined);
+
+    // Verify gzip compression kicks in when JSON response >= 1024 bytes
+    const largeItems = Array.from({ length: 16 }, (_, idx) => ({
+      id: `care-gz-${idx}`,
+      time: '10:00',
+      date: '2026-10-03',
+      category: 'feeding',
+      summary: `亲喂 ${10 + idx} 分钟 · 左侧吸吮稳定`,
+      detail: '用于验证 gzip 压缩阈值是否正常生效于局域网/公网传输通道',
+    }));
+    await fetch(`${baseUrl}/api/state/careLogs`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({ value: largeItems, force: true }),
+    });
+    const gzCheckRes = await fetch(`${baseUrl}/api/state?keys=careLogs`, {
+      headers: { Cookie: b2Cookie, 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(gzCheckRes.status, 200);
+    assert.equal(gzCheckRes.headers.get('content-encoding'), 'gzip');
+    const gzParsed = (await gzCheckRes.json()) as {
+      collections: { careLogs: { value: Array<{ id: string }> } };
+    };
+    assert.equal(gzParsed.collections.careLogs.value.length, 16);
+
+    // 5c. SSE /api/events real-time push stream delivers state change immediately
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Cookie: b2Cookie, Accept: 'text/event-stream' },
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await reader.read();
+    const readyText = decoder.decode(firstChunk.value || new Uint8Array());
+    assert.match(readyText, /event: ready/);
+
+    await fetch(`${baseUrl}/api/state/activeTimer`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({
+        value: { mode: 'breast', startedAt: 1791000012345, updatedAt: 1791000012345 },
+        force: true,
+      }),
+    });
+
+    const pushedChunk = await reader.read();
+    const pushedText = decoder.decode(pushedChunk.value || new Uint8Array());
+    assert.match(pushedText, /event: state/);
+    assert.match(pushedText, /"key":"activeTimer"/);
+    sseController.abort();
+    await reader.cancel().catch(() => {});
+
+    // 5d. Granular /api/items/:collection/:id + indexed /api/timeline/page + SSE delta verification
+    const sseDeltaController = new AbortController();
+    const sseDeltaRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Cookie: b2Cookie, Accept: 'text/event-stream' },
+      signal: sseDeltaController.signal,
+    });
+    assert.equal(sseDeltaRes.status, 200);
+    const deltaReader = sseDeltaRes.body!.getReader();
+    const deltaDecoder = new TextDecoder();
+    await deltaReader.read(); // consume ready frame
+
+    const itemPutRes = await fetch(`${baseUrl}/api/items/timeline/tl-delta-1`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({
+        item: {
+          id: 'tl-delta-1',
+          date: '2026-10-08',
+          time: '16:20',
+          title: '单条增量写入验证',
+          note: '只更新这一行 SQLite 记录',
+          tags: ['原图'],
+          hearts: 0,
+        },
+      }),
+    });
+    assert.equal(itemPutRes.status, 200);
+    const itemPutJson = (await itemPutRes.json()) as { ok: boolean; version: number };
+    assert.equal(itemPutJson.ok, true);
+    assert.ok(itemPutJson.version >= 2);
+
+    const deltaEventChunk = await deltaReader.read();
+    const deltaEventText = deltaDecoder.decode(deltaEventChunk.value || new Uint8Array());
+    assert.match(deltaEventText, /"op":"upsert"/);
+    assert.match(deltaEventText, /"id":"tl-delta-1"/);
+
+    // Indexed cursor page endpoint
+    const pageRes = await fetch(`${baseUrl}/api/timeline/page?limit=1&offset=0&month=2026-10`, {
+      headers: { Cookie: b2Cookie },
+    });
+    assert.equal(pageRes.status, 200);
+    const pageJson = (await pageRes.json()) as {
+      items: Array<{ id: string }>;
+      total: number;
+      hasMore: boolean;
+      nextOffset: number;
+    };
+    assert.equal(pageJson.items.length, 1);
+    assert.equal(pageJson.items[0].id, 'tl-delta-1');
+    assert.equal(pageJson.hasMore, true);
+    assert.equal(pageJson.nextOffset, 1);
+
+    // Elder cannot call granular write/delete endpoints
+    const elderForbiddenItem = await fetch(`${baseUrl}/api/items/timeline/tl-delta-1`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${elderAuth.token}` },
+    });
+    assert.equal(elderForbiddenItem.status, 403);
+
+    // Admin deletes single timeline item & receives SSE delete delta
+    const itemDelRes = await fetch(`${baseUrl}/api/items/timeline/tl-delta-1`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(itemDelRes.status, 200);
+    const delEventChunk = await deltaReader.read();
+    const delEventText = deltaDecoder.decode(delEventChunk.value || new Uint8Array());
+    assert.match(delEventText, /"op":"delete"/);
+    assert.match(delEventText, /"itemId":"tl-delta-1"/);
+
+    sseDeltaController.abort();
+    await deltaReader.cancel().catch(() => {});
+
     // 6. Verify 5 bad logins trigger HTTP 429
     let got429 = false;
     for (let i = 0; i < 6; i++) {
@@ -659,4 +919,137 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     assert.equal(got429, true);
   });
 });
+
+describe('Legacy v2 SQLite Upgrade Non-Destructive Migration', () => {
+  it('migrates pre-existing kv_state timeline & careLogs losslessly and remains idempotent across restarts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiguang-legacy-upgrade-'));
+    const legacyTimeline = [
+      {
+        id: 'legacy-tl-2',
+        date: '2026-09-20',
+        time: '19:45',
+        monthLabel: '2026年9月',
+        ageTag: '第 16 天',
+        title: '晚安微笑',
+        note: '睡前冲着妈妈笑了一下，必须保留所有扩展字段',
+        imageUrl: '/api/media/img_legacy_2',
+        thumbUrl: '/api/media/img_legacy_2/thumb',
+        mediaType: 'image',
+        exifStripped: false,
+        originalSizeKB: 14200,
+        fileHash: 'fh_14200_abc',
+        pHash: '1010101011001100',
+        tags: ['原图'],
+        hearts: 5,
+        heartedByElder: true,
+        familyNotes: [{ id: 'fn-legacy-1', author: '外婆', text: '真可爱', time: '20:01' }],
+        deviceId: 'xiaomi-10-pro',
+      },
+      {
+        id: 'legacy-tl-1',
+        date: '2026-09-04',
+        time: '08:12',
+        monthLabel: '2026年9月',
+        ageTag: '出生当天',
+        title: '第一天见面',
+        note: '医院产房纪念',
+        imageUrl: '/api/media/vid_legacy_1',
+        thumbUrl: '/api/media/vid_legacy_1/thumb',
+        mediaType: 'video',
+        tags: ['视频'],
+        hearts: 3,
+      },
+    ];
+    const legacyCareLogs = [
+      {
+        id: 'legacy-care-1',
+        date: '2026-09-20',
+        time: '21:10',
+        category: 'sleep',
+        summary: '夜间睡眠 4小时15分',
+        detail: '21:10 ~ 01:25 · 安稳入睡',
+        endDate: '2026-09-21',
+        endTime: '01:25',
+      },
+    ];
+
+    try {
+      // Simulate pre-v3 schema with data solely in kv_state
+      const legacyDb = new DatabaseSync(path.join(tmpDir, 'shiguang.sqlite'));
+      legacyDb.exec(`
+        CREATE TABLE kv_state (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE media_files (
+          id TEXT PRIMARY KEY,
+          filename TEXT NOT NULL,
+          mime TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions (
+          token_hash TEXT PRIMARY KEY,
+          role TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+      `);
+      legacyDb
+        .prepare('INSERT INTO kv_state (key, value_json, version, updated_at) VALUES (?, ?, ?, ?)')
+        .run('timeline', JSON.stringify(legacyTimeline), 12, '2026-09-21T01:00:00.000Z');
+      legacyDb
+        .prepare('INSERT INTO kv_state (key, value_json, version, updated_at) VALUES (?, ?, ?, ?)')
+        .run('careLogs', JSON.stringify(legacyCareLogs), 7, '2026-09-21T02:00:00.000Z');
+      legacyDb.close();
+
+      // Upgrade boot 1: LocalVaultDb migrates without touching/losing any field or version
+      const upgradedDb = new LocalVaultDb(tmpDir);
+      const versions = upgradedDb.getCollectionVersions();
+      assert.equal(versions.timeline, 12);
+      assert.equal(versions.careLogs, 7);
+
+      const tl = upgradedDb.getCollection('timeline');
+      assert.ok(tl && Array.isArray(tl.value));
+      assert.deepEqual(tl.value, legacyTimeline);
+
+      const cl = upgradedDb.getCollection('careLogs');
+      assert.ok(cl && Array.isArray(cl.value));
+      assert.deepEqual(cl.value, legacyCareLogs);
+
+      // Single-row prepend & update after upgrade preserves legacy entries and versions
+      const upsertRes = upgradedDb.upsertCollectionItem(
+        'timeline',
+        {
+          id: 'new-after-upgrade-1',
+          date: '2026-09-22',
+          time: '10:00',
+          title: '升级后的新照片',
+          tags: ['原图'],
+        },
+        12
+      );
+      assert.equal(upsertRes.conflict, false);
+      if (!upsertRes.conflict) {
+        assert.equal(upsertRes.version, 13);
+      }
+      upgradedDb.close();
+
+      // Upgrade boot 2: reopening DB is strictly idempotent & keeps both legacy and new rows + backup
+      const reopenedDb = new LocalVaultDb(tmpDir);
+      const afterReopen = reopenedDb.getCollection('timeline');
+      assert.ok(afterReopen && Array.isArray(afterReopen.value));
+      assert.equal((afterReopen.value as Array<{ id: string }>).length, 3);
+      assert.equal((afterReopen.value as Array<{ id: string }>)[0].id, 'new-after-upgrade-1');
+      assert.deepEqual((afterReopen.value as unknown[])[1], legacyTimeline[0]);
+      assert.deepEqual((afterReopen.value as unknown[])[2], legacyTimeline[1]);
+      reopenedDb.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 

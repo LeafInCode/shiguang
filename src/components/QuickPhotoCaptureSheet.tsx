@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Camera, Film, ImagePlus, ShieldCheck, X } from 'lucide-react';
 import { TimelineEntry } from '../data/sandboxSeed';
 import { formatFileSizeLabel, stripImageExifLocally } from '../utils/crypto';
-import { computeImageDHash, dHashSimilarityPercent } from '../utils/vaultCrypto';
+import {
+  computeFastFileHash,
+  computeImageDHash,
+  dHashSimilarityPercent,
+} from '../utils/vaultCrypto';
 import { computeBabyAgeTag, formatMonthLabel, getTodayLocalStr, nowHHMM } from '../utils/dateLocal';
 import { isLanConnectedAndUnlocked } from '../utils/lanSync';
 import {
@@ -10,6 +14,7 @@ import {
   getTimestampSourceLabel,
   TimestampSource,
 } from '../utils/mediaMetadata';
+import { createVideoPosterBlob, prepareImageInBackground } from '../utils/mediaThumb';
 import { saveMediaDataUrl, saveMediaFile } from '../utils/mediaStore';
 import { useDialogA11y } from '../utils/useDialogA11y';
 
@@ -48,10 +53,16 @@ export function QuickPhotoCaptureSheet({
   const [mediaKind, setMediaKind] = useState<'image' | 'video'>('image');
   const [keepOriginal, setKeepOriginal] = useState(true);
   const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [thumbBlob, setThumbBlob] = useState<Blob | null>(null);
   const [scrubbedDataUrl, setScrubbedDataUrl] = useState<string>('');
   const [origKB, setOrigKB] = useState<number>(0);
   const [cleanKB, setCleanKB] = useState<number>(0);
   const [computedHash, setComputedHash] = useState<string>('');
+  const [fileHash, setFileHash] = useState<string>('');
+  const [exactDuplicateMatch, setExactDuplicateMatch] = useState<{
+    title: string;
+    date: string;
+  } | null>(null);
   const [duplicateMatch, setDuplicateMatch] = useState<{ title: string; similarity: number } | null>(
     null
   );
@@ -80,8 +91,11 @@ export function QuickPhotoCaptureSheet({
     if (previewUrl.startsWith('blob:')) URL.revokeObjectURL(previewUrl);
     setSelectedFile(null);
     setPreviewUrl('');
+    setThumbBlob(null);
     setScrubbedDataUrl('');
     setComputedHash('');
+    setFileHash('');
+    setExactDuplicateMatch(null);
     setDuplicateMatch(null);
     setCaptureDate(activeToday);
     setCaptureTime(nowHHMM());
@@ -100,32 +114,30 @@ export function QuickPhotoCaptureSheet({
     try {
       const sizeKB = Math.max(1, Math.round(file.size / 1024));
       if (rawMode) {
-        const objUrl = URL.createObjectURL(file);
+        const prepped = await prepareImageInBackground(file, 720, 0.82, true);
+        const displayUrl = prepped ? URL.createObjectURL(prepped.blob) : URL.createObjectURL(file);
+        setThumbBlob(prepped?.blob ?? null);
         setPreviewUrl((prev) => {
           if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-          return objUrl;
+          return displayUrl;
         });
         setScrubbedDataUrl('');
         setOrigKB(sizeKB);
         setCleanKB(sizeKB);
-        try {
-          if (file.size <= 35 * 1024 * 1024) {
-            const hash = await computeImageDHash(objUrl);
-            setComputedHash(hash);
-            let best: { title: string; similarity: number } | null = null;
-            for (const entry of existingEntries) {
-              if (!entry.pHash) continue;
-              const sim = dHashSimilarityPercent(hash, entry.pHash);
-              if (sim >= 82 && (!best || sim > best.similarity)) {
-                best = { title: entry.title, similarity: sim };
-              }
+        const hash = prepped?.pHash || '';
+        setComputedHash(hash);
+        if (hash) {
+          let best: { title: string; similarity: number } | null = null;
+          for (const entry of existingEntries) {
+            if (!entry.pHash) continue;
+            const sim = dHashSimilarityPercent(hash, entry.pHash);
+            if (sim >= 82 && (!best || sim > best.similarity)) {
+              best = { title: entry.title, similarity: sim };
             }
-            setDuplicateMatch(best);
-          } else {
-            setComputedHash('');
           }
-        } catch {
-          setComputedHash('');
+          setDuplicateMatch(best);
+        } else {
+          setDuplicateMatch(null);
         }
         return;
       }
@@ -163,7 +175,17 @@ export function QuickPhotoCaptureSheet({
     setSelectedFile(file);
 
     const video = isVideoFile(file);
-    const meta = await extractMediaCaptureDateTime(file);
+    const [meta, nextFileHash] = await Promise.all([
+      extractMediaCaptureDateTime(file),
+      computeFastFileHash(file).catch(() => ''),
+    ]);
+    setFileHash(nextFileHash);
+    const exactMatch = nextFileHash
+      ? existingEntries.find((entry) => entry.fileHash && entry.fileHash === nextFileHash)
+      : undefined;
+    setExactDuplicateMatch(
+      exactMatch ? { title: exactMatch.title, date: exactMatch.date } : null
+    );
     setCaptureDate(meta.date);
     setCaptureTime(meta.time);
     setTimeSource(meta.source);
@@ -186,6 +208,8 @@ export function QuickPhotoCaptureSheet({
       const sizeKB = Math.max(1, Math.round(file.size / 1024));
       setOrigKB(sizeKB);
       setCleanKB(sizeKB);
+      const poster = await createVideoPosterBlob(file, 720, 0.82);
+      setThumbBlob(poster);
       return;
     }
 
@@ -210,6 +234,12 @@ export function QuickPhotoCaptureSheet({
       setError('请先拍照、选择图片或录制视频');
       return;
     }
+    if (exactDuplicateMatch) {
+      setError(
+        `相册中已存在完全相同的文件（${exactDuplicateMatch.date} · ${exactDuplicateMatch.title}），已阻止重复上传`
+      );
+      return;
+    }
     setSaving(true);
     setError('');
     setUploadProgress(0);
@@ -219,7 +249,7 @@ export function QuickPhotoCaptureSheet({
       const finalTime = captureTime || nowHHMM();
       const finalAgeTag = birthDate ? computeBabyAgeTag(birthDate, finalDate) : `第 ${ageDays} 天`;
       if (mediaKind === 'video' || keepOriginal || !scrubbedDataUrl) {
-        const saved = await saveMediaFile(id, selectedFile, setUploadProgress);
+        const saved = await saveMediaFile(id, selectedFile, setUploadProgress, thumbBlob);
         const entry: TimelineEntry = {
           id,
           date: finalDate,
@@ -233,6 +263,7 @@ export function QuickPhotoCaptureSheet({
               ? '记录宝宝成长的珍贵动态瞬间，直存在家里的小米主机。'
               : '原图无损直传保留完整画质，安放于小米家庭主机。'),
           imageUrl: saved.ref,
+          thumbUrl: saved.thumbRef,
           imageAlt: title.trim() || `${finalAgeTag}宝宝记录`,
           mediaType: saved.mediaKind,
           mediaMime: saved.mime,
@@ -241,6 +272,7 @@ export function QuickPhotoCaptureSheet({
           encryptedSizeKB: cleanKB,
           tags: mediaKind === 'video' ? ['每日打卡', '视频'] : ['每日打卡', '原图'],
           pHash: computedHash || undefined,
+          fileHash: fileHash || undefined,
           hearts: 0,
         };
         onSave(entry);
@@ -266,6 +298,7 @@ export function QuickPhotoCaptureSheet({
         encryptedSizeKB: cleanKB + 16,
         tags: ['每日打卡', '日常'],
         pHash: computedHash || undefined,
+        fileHash: fileHash || undefined,
         hearts: 0,
       };
       onSave(entry);
@@ -393,7 +426,16 @@ export function QuickPhotoCaptureSheet({
                 </div>
               )}
 
-              {duplicateMatch && (
+              {exactDuplicateMatch && (
+                <p className="flex items-start gap-1.5 p-2.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-xs">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    文件指纹完全一致：相册中已有「{exactDuplicateMatch.title}」（{exactDuplicateMatch.date}），无需重复上传
+                  </span>
+                </p>
+              )}
+
+              {!exactDuplicateMatch && duplicateMatch && (
                 <p className="flex items-start gap-1.5 p-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-xs">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   <span>
@@ -554,7 +596,7 @@ export function QuickPhotoCaptureSheet({
             </button>
             <button
               type="submit"
-              disabled={!previewUrl || processing || saving}
+              disabled={!previewUrl || processing || saving || Boolean(exactDuplicateMatch)}
               className="px-5 py-2 rounded-lg bg-[var(--ink)] text-[var(--canvas)] text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-90"
             >
               {saving

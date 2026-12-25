@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { ALLOWED_COLLECTIONS, LocalVaultDb } from './server/db.ts';
 import type { SessionRole } from './server/db.ts';
 
@@ -105,16 +106,125 @@ export function createApiApp(db: LocalVaultDb): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  // Lightweight zero-dependency gzip compression for JSON sync & static JS/CSS bundles (skips /api/media/* & SSE)
+  app.use((req, res, next) => {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (
+      req.method === 'HEAD' ||
+      req.path === '/api/events' ||
+      req.path.startsWith('/api/media/') ||
+      !/\bgzip\b/i.test(acceptEnc)
+    ) {
+      next();
+      return;
+    }
+
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent) {
+        return origJson(body);
+      }
+      const jsonStr = JSON.stringify(body);
+      if (Buffer.byteLength(jsonStr, 'utf8') < 1024) {
+        return origJson(body);
+      }
+      const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 6 });
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', String(gz.length));
+      return res.end(gz);
+    }) as typeof res.json;
+
+    const origSendFile = res.sendFile.bind(res);
+    res.sendFile = ((filePath: string, ...args: unknown[]) => {
+      if (/\.(html|js|css|json|svg|webmanifest)$/i.test(filePath)) {
+        try {
+          const stat = fs.statSync(filePath);
+          if (stat.size >= 1024 && stat.size <= 8 * 1024 * 1024) {
+            const raw = fs.readFileSync(filePath);
+            const gz = zlib.gzipSync(raw, { level: 6 });
+            res.type(path.extname(filePath));
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', String(gz.length));
+            res.end(gz);
+            return;
+          }
+        } catch {
+          // Fall back to default express.sendFile
+        }
+      }
+      return (origSendFile as (...a: unknown[]) => unknown)(filePath, ...args);
+    }) as typeof res.sendFile;
+
+    next();
+  });
+
   // Security & no-store headers on API routes (prevents Cloudflare/browser stale JSON cache on refresh)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (req.path.startsWith('/api/') && !req.path.startsWith('/api/media/')) {
+    if (
+      req.path.startsWith('/api/') &&
+      req.path !== '/api/events' &&
+      !req.path.startsWith('/api/media/')
+    ) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('Pragma', 'no-cache');
     }
     next();
   });
+
+  const sseClients = new Set<express.Response>();
+  let sseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  function ensureSseHeartbeat() {
+    if (sseHeartbeatTimer || sseClients.size === 0) return;
+    sseHeartbeatTimer = setInterval(() => {
+      for (const client of sseClients) {
+        try {
+          client.write(': keepalive\n\n');
+        } catch {
+          sseClients.delete(client);
+        }
+      }
+      if (sseClients.size === 0 && sseHeartbeatTimer) {
+        clearInterval(sseHeartbeatTimer);
+        sseHeartbeatTimer = null;
+      }
+    }, 25000);
+    if (typeof sseHeartbeatTimer.unref === 'function') {
+      sseHeartbeatTimer.unref();
+    }
+  }
+
+  function broadcastStateEvent(
+    key: string,
+    version: number,
+    delta?: { op: 'upsert' | 'delete'; item?: Record<string, unknown>; itemId?: string }
+  ) {
+    if (sseClients.size === 0) return;
+    let safeDelta = delta;
+    if (safeDelta?.op === 'upsert' && safeDelta.item) {
+      try {
+        if (JSON.stringify(safeDelta.item).length > 16384) {
+          safeDelta = undefined;
+        }
+      } catch {
+        safeDelta = undefined;
+      }
+    }
+    const payloadObj = safeDelta ? { key, version, ...safeDelta } : { key, version };
+    const payload = `event: state\ndata: ${JSON.stringify(payloadObj)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
 
   function requireAuth(
     req: AuthedRequest,
@@ -199,6 +309,29 @@ export function createApiApp(db: LocalVaultDb): express.Express {
       const message = err instanceof Error ? err.message : '媒体文件写入失败';
       const status = message.includes('超过上限') ? 413 : 400;
       res.status(status).json({ error: message });
+    }
+  });
+
+  app.put('/api/media/:id/thumb', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '');
+    const maxThumbBytes = 2 * 1024 * 1024;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for await (const rawChunk of req) {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        total += chunk.length;
+        if (total > maxThumbBytes) {
+          res.status(413).json({ error: '缩略图超过 2MB 上限' });
+          return;
+        }
+        chunks.push(chunk);
+      }
+      const saved = db.saveMediaThumbFromBuffer(id, Buffer.concat(chunks));
+      res.status(200).json(saved);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '缩略图保存失败';
+      res.status(400).json({ error: message });
     }
   });
 
@@ -302,9 +435,49 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     res.json({ ok: true });
   });
 
-  // -------- Protected Data Sync API --------
+  // -------- Protected Data Sync & SSE Event Push API --------
+  app.get('/api/events', requireAuth, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write('event: ready\ndata: {"ok":true}\n\n');
+
+    sseClients.add(res);
+    ensureSseHeartbeat();
+
+    req.on('close', () => {
+      sseClients.delete(res);
+      if (sseClients.size === 0 && sseHeartbeatTimer) {
+        clearInterval(sseHeartbeatTimer);
+        sseHeartbeatTimer = null;
+      }
+    });
+  });
+
+  app.get('/api/state/versions', requireAuth, (req: AuthedRequest, res) => {
+    const mediaTicket =
+      db.isAuthEnabled() && req.sessionToken ? db.createMediaTicket(req.sessionToken) : '';
+    res.json({
+      versions: db.getCollectionVersions(),
+      stats: db.getStats(),
+      role: req.sessionRole || 'admin',
+      mediaTicket,
+    });
+  });
+
   app.get('/api/state', requireAuth, (req: AuthedRequest, res) => {
-    const collections = db.getAllCollections();
+    const rawKeys = typeof req.query.keys === 'string' ? req.query.keys.trim() : '';
+    const requestedKeys = rawKeys
+      ? rawKeys
+          .split(',')
+          .map((k) => k.trim())
+          .filter(Boolean)
+      : null;
+    const collections = requestedKeys
+      ? db.getCollectionsByKeys(requestedKeys)
+      : db.getAllCollections();
     const mediaTicket =
       db.isAuthEnabled() && req.sessionToken ? db.createMediaTicket(req.sessionToken) : '';
     res.json({
@@ -333,7 +506,88 @@ export function createApiApp(db: LocalVaultDb): express.Express {
       res.status(409).json({ error: '版本冲突', latest: result.latest });
       return;
     }
+    broadcastStateEvent(key, result.record.version);
     res.json(result.record);
+  });
+
+  app.get('/api/timeline/page', requireAuth, (req, res) => {
+    const rawLimit = Number(req.query.limit);
+    const rawOffset = Number(req.query.offset);
+    const monthKey = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const page = db.queryTimelinePage({
+      limit: Number.isFinite(rawLimit) ? rawLimit : 60,
+      offset: Number.isFinite(rawOffset) ? rawOffset : 0,
+      monthKey: monthKey || undefined,
+    });
+    res.json(page);
+  });
+
+  app.put('/api/items/:collection/:id', requireAuth, requireAdmin, (req, res) => {
+    const collection = String(req.params.collection || '');
+    const id = String(req.params.id || '').trim();
+    if (collection !== 'timeline' && collection !== 'careLogs') {
+      res.status(400).json({ error: '不支持单条增量同步的数据集合' });
+      return;
+    }
+    if (!id) {
+      res.status(400).json({ error: '缺少条目 id' });
+      return;
+    }
+    const rawItem = req.body?.item;
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      res.status(400).json({ error: '缺少有效的 item 对象' });
+      return;
+    }
+    const baseVersion =
+      typeof req.body.baseVersion === 'number' ? req.body.baseVersion : undefined;
+    const force = Boolean(req.body.force);
+    const item = { ...(rawItem as Record<string, unknown>), id };
+    const result = db.upsertCollectionItem(collection, item, baseVersion, force);
+    if (result.conflict) {
+      res.status(409).json({ error: '版本冲突', latest: result.latest });
+      return;
+    }
+    broadcastStateEvent(collection, result.version, { op: 'upsert', item: result.item });
+    res.json({
+      ok: true,
+      key: collection,
+      id,
+      version: result.version,
+      updatedAt: result.updatedAt,
+      item: result.item,
+    });
+  });
+
+  app.delete('/api/items/:collection/:id', requireAuth, requireAdmin, (req, res) => {
+    const collection = String(req.params.collection || '');
+    const id = String(req.params.id || '').trim();
+    if (collection !== 'timeline' && collection !== 'careLogs') {
+      res.status(400).json({ error: '不支持单条增量删除的数据集合' });
+      return;
+    }
+    if (!id) {
+      res.status(400).json({ error: '缺少条目 id' });
+      return;
+    }
+    const baseVersion =
+      typeof req.body?.baseVersion === 'number' ? req.body.baseVersion : undefined;
+    const force = Boolean(req.body?.force);
+    const result = db.deleteCollectionItem(collection, id, baseVersion, force);
+    if (result.conflict) {
+      res.status(409).json({ error: '版本冲突', latest: result.latest });
+      return;
+    }
+    if (result.deleted) {
+      broadcastStateEvent(collection, result.version, { op: 'delete', itemId: id });
+    }
+    res.json({
+      ok: true,
+      key: collection,
+      id,
+      deleted: result.deleted,
+      version: result.version,
+      updatedAt: result.updatedAt,
+    });
   });
 
   // Restricted interaction endpoint for Elder read-only sessions (heart & family notes only)
@@ -350,6 +604,13 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
+    }
+    broadcastStateEvent('timeline', result.timeline.version, {
+      op: 'upsert',
+      item: result.item,
+    });
+    if (result.auditLogs) {
+      broadcastStateEvent('auditLogs', result.auditLogs.version);
     }
     res.json({ ok: true, timeline: result.timeline, auditLogs: result.auditLogs });
   });
@@ -376,6 +637,20 @@ export function createApiApp(db: LocalVaultDb): express.Express {
       const message = err instanceof Error ? err.message : '图片保存失败';
       res.status(400).json({ error: message });
     }
+  });
+
+  app.get('/api/media/:id/thumb', requireMediaRead, (req, res) => {
+    const id = String(req.params.id || '');
+    const found = db.getMediaThumb(id);
+    if (!found) {
+      res.status(404).json({ error: '缩略图暂未生成' });
+      return;
+    }
+    res.setHeader('Content-Type', found.mime);
+    res.setHeader('Content-Length', String(found.sizeBytes));
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    fs.createReadStream(found.filePath).pipe(res);
   });
 
   app.get('/api/media/:id', requireMediaRead, (req, res) => {
@@ -471,6 +746,50 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const gzipCache = new Map<string, { mtimeMs: number; gz: Buffer; mimeExt: string }>();
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (!/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) {
+        next();
+        return;
+      }
+      if (!/\.(js|css|svg|json|webmanifest)$/i.test(req.path)) {
+        next();
+        return;
+      }
+      const rel = req.path.replace(/^\/+/, '');
+      const absPath = path.resolve(distDir, rel);
+      if (!absPath.startsWith(distDir + path.sep) || !fs.existsSync(absPath)) {
+        next();
+        return;
+      }
+      try {
+        const stat = fs.statSync(absPath);
+        if (!stat.isFile() || stat.size < 1024 || stat.size > 8 * 1024 * 1024) {
+          next();
+          return;
+        }
+        let cached = gzipCache.get(absPath);
+        if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+          const gz = zlib.gzipSync(fs.readFileSync(absPath), { level: 6 });
+          cached = { mtimeMs: stat.mtimeMs, gz, mimeExt: path.extname(absPath) };
+          gzipCache.set(absPath, cached);
+        }
+        res.type(cached.mimeExt);
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(cached.gz.length));
+        if (req.path.startsWith('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+        res.end(req.method === 'HEAD' ? undefined : cached.gz);
+      } catch {
+        next();
+      }
+    });
     app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');

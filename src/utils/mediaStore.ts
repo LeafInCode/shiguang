@@ -12,6 +12,7 @@ import {
   isLanConnectedAndUnlocked,
   isServerMediaRef,
   uploadMediaFileToServer,
+  uploadMediaThumbToServer,
   uploadMediaToServer,
 } from './lanSync';
 
@@ -22,7 +23,7 @@ export const IDB_PREFIX = 'idb:';
 const OFFLINE_IDB_MAX_BYTES = 35 * 1024 * 1024;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
-const MAX_MEMORY_CACHE_ITEMS = 24;
+const MAX_MEMORY_CACHE_ITEMS = 120;
 const memoryCache = new Map<string, string>();
 
 function setMemoryCache(key: string, value: string): void {
@@ -120,20 +121,29 @@ export async function saveMediaDataUrl(id: string, dataUrl: string): Promise<str
 export async function saveMediaFile(
   id: string,
   file: Blob,
-  onProgress?: (percent: number) => void
-): Promise<{ ref: string; mediaKind: 'image' | 'video'; mime: string }> {
+  onProgress?: (percent: number) => void,
+  thumbBlob?: Blob | null
+): Promise<{ ref: string; thumbRef?: string; mediaKind: 'image' | 'video'; mime: string }> {
   const safeKey = id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || `med_${Date.now()}`;
   const isVideo = file.type.startsWith('video/');
 
   if (isLanConnectedAndUnlocked()) {
     const uploaded = await uploadMediaFileToServer(file, safeKey, onProgress);
     if (uploaded.ok) {
-      if (!isVideo && file.size <= 25 * 1024 * 1024) {
+      let thumbRef: string | undefined;
+      if (thumbBlob && thumbBlob.size > 0) {
+        const thumbRes = await uploadMediaThumbToServer(uploaded.id, thumbBlob);
+        if (thumbRes.ok) {
+          thumbRef = thumbRes.url;
+        }
+      }
+      if (!isVideo && file.size <= 8 * 1024 * 1024) {
         const objUrl = URL.createObjectURL(file);
         setMemoryCache(uploaded.url, objUrl);
       }
       return {
         ref: uploaded.url,
+        thumbRef,
         mediaKind: uploaded.mediaKind,
         mime: uploaded.mime,
       };

@@ -321,7 +321,46 @@ export async function logoutLanSession(): Promise<void> {
   }
 }
 
-export async function fetchServerState(): Promise<
+export async function fetchServerVersions(): Promise<
+  | {
+      ok: true;
+      versions: Record<string, number>;
+      stats: ServerStats;
+      role: LanSessionRole;
+    }
+  | { ok: false; authRequired?: boolean; offline?: boolean }
+> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/state/versions',
+      { method: 'GET', headers: buildAuthHeaders() },
+      4000
+    );
+    if (res.status === 401) {
+      serverAuthenticated = false;
+      return { ok: false, authRequired: true };
+    }
+    if (!res.ok) {
+      return { ok: false, offline: true };
+    }
+    const data = (await res.json()) as {
+      versions: Record<string, number>;
+      stats: ServerStats;
+      role?: LanSessionRole;
+      mediaTicket?: string;
+    };
+    const role: LanSessionRole = data.role === 'elder' ? 'elder' : 'admin';
+    sessionRole = role;
+    if (data.mediaTicket) {
+      mediaTicket = data.mediaTicket;
+    }
+    return { ok: true, versions: data.versions || {}, stats: data.stats, role };
+  } catch {
+    return { ok: false, offline: true };
+  }
+}
+
+export async function fetchServerState(keys?: string[]): Promise<
   | {
       ok: true;
       collections: Record<string, RemoteStateRecord>;
@@ -331,8 +370,13 @@ export async function fetchServerState(): Promise<
   | { ok: false; authRequired?: boolean; offline?: boolean }
 > {
   try {
+    const cleanKeys = keys?.map((k) => k.trim()).filter(Boolean);
+    const url =
+      cleanKeys && cleanKeys.length > 0
+        ? `/api/state?keys=${encodeURIComponent(cleanKeys.join(','))}`
+        : '/api/state';
     const res = await fetchWithTimeout(
-      '/api/state',
+      url,
       { method: 'GET', headers: buildAuthHeaders() },
       5000
     );
@@ -358,6 +402,139 @@ export async function fetchServerState(): Promise<
   } catch {
     return { ok: false, offline: true };
   }
+}
+
+export interface SseStateEvent {
+  key: string;
+  version: number;
+  op?: 'upsert' | 'delete';
+  item?: Record<string, unknown>;
+  itemId?: string;
+}
+
+export function subscribeServerEvents(handlers: {
+  onStateChange: (ev: SseStateEvent) => void;
+  onConnectionChange?: (connected: boolean) => void;
+  onAuthRequired?: () => void;
+}): () => void {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    return () => {};
+  }
+
+  let disposed = false;
+  let activeController: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+  let retryDelayMs = 1500;
+
+  const scheduleReconnect = () => {
+    if (disposed) return;
+    handlers.onConnectionChange?.(false);
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+    }
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, retryDelayMs);
+    retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.6));
+  };
+
+  const processFrame = (frame: string) => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(':')) continue;
+      if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trim());
+      }
+    }
+    if (eventName === 'ready') {
+      retryDelayMs = 1500;
+      handlers.onConnectionChange?.(true);
+      return;
+    }
+    if (eventName === 'state' && dataLines.length > 0) {
+      try {
+        const parsed = JSON.parse(dataLines.join('\n')) as Partial<SseStateEvent>;
+        if (parsed.key && typeof parsed.version === 'number') {
+          handlers.onStateChange({
+            key: parsed.key,
+            version: parsed.version,
+            op: parsed.op,
+            item: parsed.item,
+            itemId: parsed.itemId,
+          });
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    }
+  };
+
+  const connect = async () => {
+    if (disposed) return;
+    activeController = new AbortController();
+    try {
+      const res = await fetch('/api/events', {
+        method: 'GET',
+        headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
+        credentials: 'same-origin',
+        signal: activeController.signal,
+      });
+      if (res.status === 401) {
+        serverAuthenticated = false;
+        handlers.onConnectionChange?.(false);
+        handlers.onAuthRequired?.();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        scheduleReconnect();
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!disposed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.search(/\r?\n\r?\n/);
+        while (sepIdx !== -1) {
+          const rawFrame = buffer.slice(0, sepIdx);
+          const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
+          buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
+          processFrame(rawFrame);
+          sepIdx = buffer.search(/\r?\n\r?\n/);
+        }
+      }
+      if (!disposed) {
+        scheduleReconnect();
+      }
+    } catch {
+      if (!disposed) {
+        scheduleReconnect();
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    disposed = true;
+    handlers.onConnectionChange?.(false);
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+  };
 }
 
 export async function pushCollection(
@@ -400,6 +577,110 @@ export async function pushCollection(
     }
     const record = (await res.json()) as RemoteStateRecord;
     return { status: 'ok', record };
+  } catch {
+    return { status: 'offline' };
+  }
+}
+
+export async function upsertServerItem(
+  collection: 'timeline' | 'careLogs',
+  item: { id: string } & Record<string, unknown>,
+  baseVersion?: number,
+  force = false
+): Promise<
+  | { status: 'ok'; version: number; updatedAt: string; item: Record<string, unknown> }
+  | { status: 'conflict'; latest: RemoteStateRecord }
+  | { status: 'forbidden' }
+  | { status: 'auth-required' }
+  | { status: 'offline' }
+> {
+  try {
+    const res = await fetchWithTimeout(
+      `/api/items/${encodeURIComponent(collection)}/${encodeURIComponent(item.id)}`,
+      {
+        method: 'PUT',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ item, baseVersion, force }),
+      },
+      5000
+    );
+    if (res.status === 401) {
+      serverAuthenticated = false;
+      return { status: 'auth-required' };
+    }
+    if (res.status === 403) {
+      return { status: 'forbidden' };
+    }
+    if (res.status === 409) {
+      const data = (await res.json()) as { latest: RemoteStateRecord };
+      return { status: 'conflict', latest: data.latest };
+    }
+    if (!res.ok) {
+      return { status: 'offline' };
+    }
+    const data = (await res.json()) as {
+      version: number;
+      updatedAt: string;
+      item: Record<string, unknown>;
+    };
+    return {
+      status: 'ok',
+      version: data.version,
+      updatedAt: data.updatedAt,
+      item: data.item,
+    };
+  } catch {
+    return { status: 'offline' };
+  }
+}
+
+export async function deleteServerItem(
+  collection: 'timeline' | 'careLogs',
+  id: string,
+  baseVersion?: number,
+  force = false
+): Promise<
+  | { status: 'ok'; deleted: boolean; version: number; updatedAt: string }
+  | { status: 'conflict'; latest: RemoteStateRecord }
+  | { status: 'forbidden' }
+  | { status: 'auth-required' }
+  | { status: 'offline' }
+> {
+  try {
+    const res = await fetchWithTimeout(
+      `/api/items/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ baseVersion, force }),
+      },
+      5000
+    );
+    if (res.status === 401) {
+      serverAuthenticated = false;
+      return { status: 'auth-required' };
+    }
+    if (res.status === 403) {
+      return { status: 'forbidden' };
+    }
+    if (res.status === 409) {
+      const data = (await res.json()) as { latest: RemoteStateRecord };
+      return { status: 'conflict', latest: data.latest };
+    }
+    if (!res.ok) {
+      return { status: 'offline' };
+    }
+    const data = (await res.json()) as {
+      deleted: boolean;
+      version: number;
+      updatedAt: string;
+    };
+    return {
+      status: 'ok',
+      deleted: data.deleted,
+      version: data.version,
+      updatedAt: data.updatedAt,
+    };
   } catch {
     return { status: 'offline' };
   }
@@ -566,6 +847,42 @@ export async function deleteMediaFromServer(url?: string): Promise<void> {
   }
 }
 
+export function extractServerMediaId(url?: string): string | null {
+  if (!url || !url.startsWith('/api/media/')) return null;
+  const rest = url.slice('/api/media/'.length).split('?')[0];
+  const id = rest.split('/')[0];
+  return id ? decodeURIComponent(id) : null;
+}
+
+export async function uploadMediaThumbToServer(
+  mediaIdOrUrl: string,
+  thumbBlob: Blob
+): Promise<{ ok: true; url: string } | { ok: false }> {
+  if (!isLanConnectedAndUnlocked()) return { ok: false };
+  const id = mediaIdOrUrl.startsWith('/api/media/')
+    ? extractServerMediaId(mediaIdOrUrl)
+    : mediaIdOrUrl;
+  if (!id) return { ok: false };
+  try {
+    const res = await fetchWithTimeout(
+      `/api/media/${encodeURIComponent(id)}/thumb`,
+      {
+        method: 'PUT',
+        headers: buildAuthHeaders({
+          'Content-Type': thumbBlob.type || 'image/jpeg',
+        }),
+        body: thumbBlob,
+      },
+      10000
+    );
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as { url?: string };
+    return data.url ? { ok: true, url: data.url } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export function isServerMediaRef(url?: string): boolean {
   return Boolean(url && url.startsWith('/api/media/'));
 }
@@ -587,6 +904,20 @@ export function resolveMediaDownloadUrl(url?: string): string | undefined {
   return `${playUrl}${sep}download=1`;
 }
 
+const preloadedUrls = new Set<string>();
+
+export function preloadServerImage(url?: string): void {
+  if (typeof window === 'undefined' || !url) return;
+  const playUrl = resolveMediaPlayUrl(url);
+  if (!playUrl || preloadedUrls.has(playUrl)) return;
+  if (preloadedUrls.size > 120) preloadedUrls.clear();
+  preloadedUrls.add(playUrl);
+  const img = new Image();
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.src = playUrl;
+}
+
 export function getCachedServerBlobUrl(url?: string): string | undefined {
   if (!url) return undefined;
   const hit = blobUrlCache.get(url);
@@ -595,6 +926,40 @@ export function getCachedServerBlobUrl(url?: string): string | undefined {
     blobUrlCache.set(url, hit);
   }
   return hit;
+}
+
+export async function fetchMediaRange(
+  url: string,
+  start: number,
+  endInclusive: number
+): Promise<{ buffer: ArrayBuffer; totalSize: number } | null> {
+  if (!isServerMediaRef(url)) return null;
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        headers: buildAuthHeaders({
+          Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}`,
+        }),
+      },
+      10000
+    );
+    if (res.status !== 206 && res.status !== 200) return null;
+    const buffer = await res.arrayBuffer();
+    const cr = res.headers.get('content-range');
+    let totalSize = buffer.byteLength;
+    if (cr) {
+      const m = cr.match(/\/(\d+)$/);
+      if (m) totalSize = Number(m[1]) || totalSize;
+    } else {
+      const cl = res.headers.get('content-length');
+      if (cl) totalSize = Number(cl) || totalSize;
+    }
+    return { buffer, totalSize };
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchMediaBlobUrl(url: string): Promise<string | undefined> {

@@ -10,6 +10,7 @@ import {
 } from '../utils/dateLocal';
 import { isVideoMediaRef, SafeImage } from './SafeImage';
 import { PhotoLightbox } from './PhotoLightbox';
+import { VirtualVariableList } from './WindowedVirtualList';
 
 interface ElderGalleryViewProps {
   profile: BabyProfile;
@@ -126,20 +127,27 @@ export function ElderGalleryView({
         )}
       </header>
 
-      {/* Borderless gallery plates */}
-      <div className="space-y-14 sm:space-y-24">
-        {visibleEntries.map((entry, idx) => {
+      {/* Borderless gallery plates (windowed DOM virtualization for smooth scrolling across large albums) */}
+      <VirtualVariableList
+        items={visibleEntries}
+        getKey={(entry) => entry.id}
+        estimatedItemHeight={680}
+        gapY={72}
+        overscanPx={1200}
+        directRenderThreshold={8}
+        renderItem={(entry, idx) => {
           const hearts = entry.hearts ?? 0;
           const hearted = Boolean(entry.heartedByElder);
           const notes = entry.familyNotes ?? [];
 
           return (
-            <article key={entry.id} className="space-y-7">
+            <article className="cv-card space-y-7">
               {entry.imageUrl &&
                 (isVideoMediaRef(entry.imageUrl, entry.mediaType) ? (
                   <div className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-black w-full">
                     <SafeImage
                       src={entry.imageUrl}
+                      thumbSrc={entry.thumbUrl}
                       alt={entry.imageAlt || entry.title}
                       mediaType="video"
                       className="w-full h-full object-contain"
@@ -163,6 +171,7 @@ export function ElderGalleryView({
                   >
                     <SafeImage
                       src={entry.imageUrl}
+                      thumbSrc={entry.thumbUrl}
                       alt={entry.imageAlt || entry.title}
                       mediaType={entry.mediaType}
                       className="w-full h-full object-cover"
@@ -240,8 +249,8 @@ export function ElderGalleryView({
               </div>
             </article>
           );
-        })}
-      </div>
+        }}
+      />
 
       {lightboxIdx !== null && (
         <PhotoLightbox

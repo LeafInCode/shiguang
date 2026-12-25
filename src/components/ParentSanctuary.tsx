@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -66,10 +66,17 @@ import { CareLogEditorSheet } from './CareLogEditorSheet';
 import { HealthAndSummarySheet } from './HealthAndSummarySheet';
 import { QuickPhotoCaptureSheet } from './QuickPhotoCaptureSheet';
 import { TimelineSandbox } from './TimelineSandbox';
-import { GrowthCurveSandbox } from './GrowthCurveSandbox';
-import { VaccineMilestoneSandbox } from './VaccineMilestoneSandbox';
-import { MonthlyKeepsakeView } from './MonthlyKeepsakeView';
 import { PWAInstallButton } from './PWAInstallButton';
+
+const GrowthCurveSandbox = lazy(() =>
+  import('./GrowthCurveSandbox').then((m) => ({ default: m.GrowthCurveSandbox }))
+);
+const VaccineMilestoneSandbox = lazy(() =>
+  import('./VaccineMilestoneSandbox').then((m) => ({ default: m.VaccineMilestoneSandbox }))
+);
+const MonthlyKeepsakeView = lazy(() =>
+  import('./MonthlyKeepsakeView').then((m) => ({ default: m.MonthlyKeepsakeView }))
+);
 
 type ParentTab = 'care' | 'photos' | 'growth' | 'milestones' | 'keepsake';
 type DiaperKind = '湿' | '大便' | '混合';
@@ -1653,108 +1660,132 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
       )}
 
       {activeTab === 'growth' && (
-        <GrowthCurveSandbox
-          profile={props.profile}
-          records={props.growthRecords}
-          canWrite
-          canDelete
-          onAddRecord={(rec) => {
-            props.onAddGrowth(rec);
-            flashToast('已保存本次体检记录');
-          }}
-          onUpdateRecord={
-            props.onUpdateGrowth
-              ? (rec) => {
-                  props.onUpdateGrowth?.(rec);
-                  flashToast('已更新体检记录');
-                }
-              : undefined
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+              正在加载生长曲线…
+            </div>
           }
-          onDeleteRecord={(id) => {
-            props.onDeleteGrowth(id);
-            flashToast('已移入 30 天回收站');
-          }}
-        />
+        >
+          <GrowthCurveSandbox
+            profile={props.profile}
+            records={props.growthRecords}
+            canWrite
+            canDelete
+            onAddRecord={(rec) => {
+              props.onAddGrowth(rec);
+              flashToast('已保存本次体检记录');
+            }}
+            onUpdateRecord={
+              props.onUpdateGrowth
+                ? (rec) => {
+                    props.onUpdateGrowth?.(rec);
+                    flashToast('已更新体检记录');
+                  }
+                : undefined
+            }
+            onDeleteRecord={(id) => {
+              props.onDeleteGrowth(id);
+              flashToast('已移入 30 天回收站');
+            }}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'milestones' && (
-        <VaccineMilestoneSandbox
-          profile={props.profile}
-          vaccines={props.vaccines}
-          milestones={props.milestones}
-          solids={props.solids}
-          canWrite
-          onToggleVaccine={props.onToggleVaccine}
-          onToggleMilestone={props.onToggleMilestone}
-          onSaveVaccine={
-            props.onSaveVaccine
-              ? (item, isNew) => {
-                  props.onSaveVaccine?.(item, isNew);
-                  flashToast(isNew ? `已添加 ${item.name}` : `已保存 ${item.name}`);
-                }
-              : undefined
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+              正在加载疫苗与发育日程…
+            </div>
           }
-          onDeleteVaccine={
-            props.onDeleteVaccine
-              ? (id) => {
-                  const deleted = props.vaccines.find((v) => v.id === id);
-                  props.onDeleteVaccine?.(id);
-                  flashToast(
-                    deleted ? `已删除「${deleted.name}」` : '已删除该疫苗记录',
-                    deleted && props.onSaveVaccine
-                      ? {
-                          label: '撤销',
-                          onUndo: () => {
-                            props.onSaveVaccine?.(deleted, true);
-                            flashToast(`已恢复「${deleted.name}」`);
-                          },
-                        }
-                      : undefined
-                  );
-                }
-              : undefined
-          }
-          onSaveMilestone={
-            props.onSaveMilestone
-              ? (item, isNew) => {
-                  props.onSaveMilestone?.(item, isNew);
-                  flashToast(isNew ? `已添加「${item.title}」` : `已保存「${item.title}」`);
-                }
-              : undefined
-          }
-          onDeleteMilestone={
-            props.onDeleteMilestone
-              ? (id) => {
-                  const deleted = props.milestones.find((m) => m.id === id);
-                  props.onDeleteMilestone?.(id);
-                  flashToast(
-                    deleted ? `已删除「${deleted.title}」` : '已删除该里程碑',
-                    deleted && props.onSaveMilestone
-                      ? {
-                          label: '撤销',
-                          onUndo: () => {
-                            props.onSaveMilestone?.(deleted, true);
-                            flashToast(`已恢复「${deleted.title}」`);
-                          },
-                        }
-                      : undefined
-                  );
-                }
-              : undefined
-          }
-          onChangeSolids={props.onChangeSolids}
-        />
+        >
+          <VaccineMilestoneSandbox
+            profile={props.profile}
+            vaccines={props.vaccines}
+            milestones={props.milestones}
+            solids={props.solids}
+            canWrite
+            onToggleVaccine={props.onToggleVaccine}
+            onToggleMilestone={props.onToggleMilestone}
+            onSaveVaccine={
+              props.onSaveVaccine
+                ? (item, isNew) => {
+                    props.onSaveVaccine?.(item, isNew);
+                    flashToast(isNew ? `已添加 ${item.name}` : `已保存 ${item.name}`);
+                  }
+                : undefined
+            }
+            onDeleteVaccine={
+              props.onDeleteVaccine
+                ? (id) => {
+                    const deleted = props.vaccines.find((v) => v.id === id);
+                    props.onDeleteVaccine?.(id);
+                    flashToast(
+                      deleted ? `已删除「${deleted.name}」` : '已删除该疫苗记录',
+                      deleted && props.onSaveVaccine
+                        ? {
+                            label: '撤销',
+                            onUndo: () => {
+                              props.onSaveVaccine?.(deleted, true);
+                              flashToast(`已恢复「${deleted.name}」`);
+                            },
+                          }
+                        : undefined
+                    );
+                  }
+                : undefined
+            }
+            onSaveMilestone={
+              props.onSaveMilestone
+                ? (item, isNew) => {
+                    props.onSaveMilestone?.(item, isNew);
+                    flashToast(isNew ? `已添加「${item.title}」` : `已保存「${item.title}」`);
+                  }
+                : undefined
+            }
+            onDeleteMilestone={
+              props.onDeleteMilestone
+                ? (id) => {
+                    const deleted = props.milestones.find((m) => m.id === id);
+                    props.onDeleteMilestone?.(id);
+                    flashToast(
+                      deleted ? `已删除「${deleted.title}」` : '已删除该里程碑',
+                      deleted && props.onSaveMilestone
+                        ? {
+                            label: '撤销',
+                            onUndo: () => {
+                              props.onSaveMilestone?.(deleted, true);
+                              flashToast(`已恢复「${deleted.title}」`);
+                            },
+                          }
+                        : undefined
+                    );
+                  }
+                : undefined
+            }
+            onChangeSolids={props.onChangeSolids}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'keepsake' && (
-        <MonthlyKeepsakeView
-          profile={props.profile}
-          todayStr={activeToday}
-          timeline={props.timeline}
-          careLogs={props.careLogs}
-          growthRecords={props.growthRecords}
-          milestones={props.milestones}
-        />
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+              正在生成月度成长手账…
+            </div>
+          }
+        >
+          <MonthlyKeepsakeView
+            profile={props.profile}
+            todayStr={activeToday}
+            timeline={props.timeline}
+            careLogs={props.careLogs}
+            growthRecords={props.growthRecords}
+            milestones={props.milestones}
+          />
+        </Suspense>
       )}
 
       <div className="pt-8 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--ink-muted)] no-print">

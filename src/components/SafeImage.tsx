@@ -1,8 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, Film, ImageOff, Play } from 'lucide-react';
 import {
-  fetchMediaBlobUrl,
-  isLanAuthActive,
   isServerMediaRef,
   resolveMediaDownloadUrl,
   resolveMediaPlayUrl,
@@ -11,11 +9,13 @@ import { getCachedMediaUrl, isIdbMediaRef, loadMediaDataUrl } from '../utils/med
 
 interface SafeImageProps {
   src?: string;
+  thumbSrc?: string;
   alt: string;
   className?: string;
   fallbackTitle?: string;
   mediaType?: 'image' | 'video';
   compact?: boolean;
+  priority?: boolean;
 }
 
 export function isVideoMediaRef(src?: string, mediaType?: 'image' | 'video'): boolean {
@@ -29,78 +29,65 @@ export function isVideoMediaRef(src?: string, mediaType?: 'image' | 'video'): bo
 
 export function SafeImage({
   src,
+  thumbSrc,
   alt,
   className = '',
   fallbackTitle,
   mediaType,
   compact = false,
+  priority = false,
 }: SafeImageProps) {
   const isVideo = isVideoMediaRef(src, mediaType);
-  const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() => {
-    if (!src) return undefined;
-    if (isVideo && isServerMediaRef(src)) {
-      return resolveMediaPlayUrl(src);
-    }
+  // In grid/card feeds (or when a video poster exists for compact cards), prefer lightweight thumbSrc first!
+  const effectiveThumb = thumbSrc ? resolveMediaPlayUrl(thumbSrc) : undefined;
+  const effectivePrimary = src
+    ? isServerMediaRef(src)
+      ? resolveMediaPlayUrl(src)
+      : src
+    : undefined;
+
+  // Compact video cards with a thumbSrc render as fast <img> + Play icon (0 <video> decoders in grid!)
+  const renderVideoAsPosterImg = isVideo && compact && Boolean(effectiveThumb);
+
+  const [resolvedIdbSrc, setResolvedIdbSrc] = useState<string | undefined>(() => {
+    if (!src || !isIdbMediaRef(src)) return undefined;
     return getCachedMediaUrl(src);
   });
-  const [failed, setFailed] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const [primaryFailed, setPrimaryFailed] = useState(false);
+  const [fullLoaded, setFullLoaded] = useState(false);
 
   useEffect(() => {
-    setFailed(false);
-    if (!src) {
-      setResolvedSrc(undefined);
+    setThumbFailed(false);
+    setPrimaryFailed(false);
+    setFullLoaded(false);
+
+    if (!src || !isIdbMediaRef(src)) {
+      setResolvedIdbSrc(undefined);
       return;
     }
 
-    if (isIdbMediaRef(src)) {
-      const cached = getCachedMediaUrl(src);
-      if (cached) {
-        setResolvedSrc(cached);
-        return;
-      }
-      let active = true;
-      loadMediaDataUrl(src).then((url) => {
-        if (!active) return;
-        if (url) setResolvedSrc(url);
-        else setFailed(true);
-      });
-      return () => {
-        active = false;
-      };
+    const cached = getCachedMediaUrl(src);
+    if (cached) {
+      setResolvedIdbSrc(cached);
+      return;
     }
+    let active = true;
+    loadMediaDataUrl(src).then((url) => {
+      if (!active) return;
+      if (url) setResolvedIdbSrc(url);
+      else setPrimaryFailed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [src, thumbSrc]);
 
-    if (isServerMediaRef(src)) {
-      if (isVideo) {
-        // Stream directly via native <video> + HTTP Range (206 Partial Content) + ?mt= media ticket
-        setResolvedSrc(resolveMediaPlayUrl(src));
-        return;
-      }
-      const cached = getCachedMediaUrl(src);
-      if (cached && !isLanAuthActive()) {
-        setResolvedSrc(cached);
-        return;
-      }
-      if (cached && (cached.startsWith('blob:') || cached.startsWith('data:'))) {
-        setResolvedSrc(cached);
-        return;
-      }
-      let active = true;
-      fetchMediaBlobUrl(src).then((blobUrl) => {
-        if (!active) return;
-        if (blobUrl) setResolvedSrc(blobUrl);
-        else setFailed(true);
-      });
-      return () => {
-        active = false;
-      };
-    }
+  const activePrimaryUrl = isIdbMediaRef(src) ? resolvedIdbSrc : effectivePrimary;
 
-    setResolvedSrc(src);
-  }, [src, isVideo]);
-
-  if (!src || failed) {
+  if (!src || primaryFailed) {
     const downloadUrl =
-      failed && !compact && isServerMediaRef(src) ? resolveMediaDownloadUrl(src) : undefined;
+      primaryFailed && !compact && isServerMediaRef(src) ? resolveMediaDownloadUrl(src) : undefined;
     return (
       <div
         className={`flex flex-col items-center justify-center gap-2 bg-[var(--surface-muted)] text-[var(--ink-muted)] p-4 sm:p-6 text-center ${className}`}
@@ -109,7 +96,7 @@ export function SafeImage({
       >
         {isVideo ? <Film className="w-5 h-5 opacity-60" /> : <ImageOff className="w-5 h-5 opacity-60" />}
         <span className="text-xs font-serif">{fallbackTitle || alt}</span>
-        {failed && !compact && (
+        {primaryFailed && !compact && (
           <span className="text-[11px] opacity-75 max-w-[240px]">
             当前浏览器暂不支持预览此格式（如 HEIC/HEVC）
           </span>
@@ -129,10 +116,34 @@ export function SafeImage({
     );
   }
 
-  if (!resolvedSrc) {
+  // Video poster thumbnail inside compact grid (zero <video> decoder overhead)
+  if (renderVideoAsPosterImg && !thumbFailed && effectiveThumb) {
+    return (
+      <div className="relative w-full h-full bg-black/90">
+        <img
+          src={effectiveThumb}
+          alt={alt}
+          loading={priority ? 'eager' : 'lazy'}
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setThumbFailed(true)}
+          className={className}
+        />
+        <span
+          aria-hidden="true"
+          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center"
+        >
+          <Play className="w-3 h-3 fill-current ml-0.5" />
+        </span>
+      </div>
+    );
+  }
+
+  // Waiting on IndexedDB read
+  if (isIdbMediaRef(src) && !activePrimaryUrl) {
     return (
       <div
-        className={`bg-[var(--surface-muted)] animate-pulse ${className}`}
+        className={`bg-[var(--surface-muted)] ${className}`}
         role="img"
         aria-label={alt}
       />
@@ -144,16 +155,16 @@ export function SafeImage({
       return (
         <div className="relative w-full h-full bg-black/90">
           <video
-            src={resolvedSrc}
+            src={activePrimaryUrl}
             muted
             playsInline
             preload="metadata"
-            onError={() => setFailed(true)}
+            onError={() => setPrimaryFailed(true)}
             className={className}
           />
           <span
             aria-hidden="true"
-            className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center backdrop-blur-[1px]"
+            className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center"
           >
             <Play className="w-3 h-3 fill-current ml-0.5" />
           </span>
@@ -163,27 +174,69 @@ export function SafeImage({
 
     return (
       <video
-        src={resolvedSrc}
+        src={activePrimaryUrl}
+        poster={!thumbFailed ? effectiveThumb : undefined}
         controls
         playsInline
         preload="metadata"
         aria-label={alt}
         onClick={(e) => e.stopPropagation()}
-        onError={() => setFailed(true)}
+        onError={() => setPrimaryFailed(true)}
         className={`min-h-[200px] bg-black ${className}`}
       />
     );
   }
 
+  // Progressive Lightbox / priority view: show crisp cached thumb immediately at 0ms, layer original on top
+  if (priority && effectiveThumb && !thumbFailed && activePrimaryUrl && activePrimaryUrl !== effectiveThumb) {
+    return (
+      <div className="relative w-full h-full flex items-center justify-center">
+        {!fullLoaded && (
+          <img
+            src={effectiveThumb}
+            alt={alt}
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() => setThumbFailed(true)}
+            className={`${className} opacity-95`}
+          />
+        )}
+        <img
+          src={activePrimaryUrl}
+          alt={alt}
+          loading="eager"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onLoad={() => setFullLoaded(true)}
+          onError={() => {
+            // If full-res format (e.g. HEIC) fails on desktop, keep showing WebP/JPG thumb cleanly!
+            if (thumbFailed) setPrimaryFailed(true);
+            else setFullLoaded(false);
+          }}
+          className={`${className} ${fullLoaded ? '' : 'absolute inset-0 opacity-0 pointer-events-none'}`}
+        />
+      </div>
+    );
+  }
+
+  // Standard grid / card image: native <img> with loading="lazy" + decoding="async" + immutable HTTP cache
+  const displayImgUrl = !thumbFailed && effectiveThumb ? effectiveThumb : activePrimaryUrl;
+
   return (
     <img
-      src={resolvedSrc}
+      src={displayImgUrl}
       alt={alt}
-      loading="lazy"
+      loading={priority ? 'eager' : 'lazy'}
+      decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (!thumbFailed && effectiveThumb && displayImgUrl === effectiveThumb) {
+          setThumbFailed(true);
+        } else {
+          setPrimaryFailed(true);
+        }
+      }}
       className={className}
     />
   );
 }
-

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import {
   Baby,
   Check,
@@ -10,10 +10,15 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AuditLogEntry, BabyProfile, TrashItem } from '../data/domainTypes';
-import { EncryptionLabSection } from './EncryptionLabSection';
-import { XiaomiBlueprintSection } from './XiaomiBlueprintSection';
 import { LanConnectionState, LanServerPanel } from './LanServerPanel';
 import { ServerStats } from '../utils/lanSync';
+
+const EncryptionLabSection = lazy(() =>
+  import('./EncryptionLabSection').then((m) => ({ default: m.EncryptionLabSection }))
+);
+const XiaomiBlueprintSection = lazy(() =>
+  import('./XiaomiBlueprintSection').then((m) => ({ default: m.XiaomiBlueprintSection }))
+);
 
 type AdminTab = 'sync-backup' | 'governance' | 'xiaomi';
 
@@ -51,6 +56,7 @@ interface AdminConsoleViewProps {
     onPushAll: () => Promise<void>;
     onPullAll: () => Promise<void>;
     onMigratePhotos: () => Promise<void>;
+    onCalibrateLegacyMedia?: () => Promise<void>;
     onRefreshStatus: () => Promise<void>;
   };
 }
@@ -189,11 +195,19 @@ export function AdminConsoleView(props: AdminConsoleViewProps) {
       {tab === 'sync-backup' && (
         <div className="max-w-[1200px] mx-auto px-4 sm:px-6 md:px-10 pt-6 sm:pt-8 space-y-6 sm:space-y-8">
           {props.lanServer && <LanServerPanel {...props.lanServer} />}
-          <EncryptionLabSection
-            getVaultSnapshot={props.getVaultSnapshot}
-            onRestoreSnapshot={props.onRestoreSnapshot}
-            onAudit={props.onAudit}
-          />
+          <Suspense
+            fallback={
+              <div className="py-8 text-center text-xs text-[var(--ink-muted)]">
+                正在加载备份加密模块…
+              </div>
+            }
+          >
+            <EncryptionLabSection
+              getVaultSnapshot={props.getVaultSnapshot}
+              onRestoreSnapshot={props.onRestoreSnapshot}
+              onAudit={props.onAudit}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -349,10 +363,18 @@ export function AdminConsoleView(props: AdminConsoleViewProps) {
 
       {/* Tab 3: Xiaomi 10 Pro deployment scripts & Tailscale HTTPS guide */}
       {tab === 'xiaomi' && (
-        <XiaomiBlueprintSection
-          checkedIds={props.checkedIds}
-          onToggleCheck={props.onToggleCheck}
-        />
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+              正在加载部署指引…
+            </div>
+          }
+        >
+          <XiaomiBlueprintSection
+            checkedIds={props.checkedIds}
+            onToggleCheck={props.onToggleCheck}
+          />
+        </Suspense>
       )}
     </div>
   );

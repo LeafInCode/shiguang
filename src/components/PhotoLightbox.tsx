@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Heart, PencilLine, ShieldCheck, Trash2, X } from 'lucide-react';
 import { TimelineEntry } from '../data/sandboxSeed';
 import { formatEntryDateTime } from '../utils/dateLocal';
-import { isServerMediaRef, resolveMediaDownloadUrl } from '../utils/lanSync';
+import { isServerMediaRef, preloadServerImage, resolveMediaDownloadUrl } from '../utils/lanSync';
 import { isIdbMediaRef, loadMediaDataUrl } from '../utils/mediaStore';
 import { SafeImage } from './SafeImage';
 
@@ -47,6 +47,15 @@ export function PhotoLightbox({
       document.body.style.overflow = prevOverflow;
     };
   }, [index, entries.length, onChangeIndex, onClose]);
+
+  useEffect(() => {
+    const neighbors = [entries[index - 1], entries[index + 1]];
+    for (const item of neighbors) {
+      if (!item || item.mediaType === 'video') continue;
+      if (item.thumbUrl) preloadServerImage(item.thumbUrl);
+      if (item.imageUrl && isServerMediaRef(item.imageUrl)) preloadServerImage(item.imageUrl);
+    }
+  }, [index, entries]);
 
   if (!current) return null;
 
@@ -178,8 +187,10 @@ export function PhotoLightbox({
 
         <SafeImage
           src={current.imageUrl}
+          thumbSrc={current.thumbUrl}
           alt={current.imageAlt || current.title}
           mediaType={current.mediaType}
+          priority
           className="max-w-full max-h-full object-contain rounded-sm"
           fallbackTitle={current.title}
         />

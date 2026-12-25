@@ -97,6 +97,16 @@
   padding-bottom: max(1rem, env(safe-area-inset-bottom));
 }
 
+.cv-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
+}
+
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

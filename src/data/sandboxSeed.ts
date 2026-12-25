@@ -7,6 +7,7 @@ export interface TimelineEntry {
   title: string;
   note: string;
   imageUrl?: string;
+  thumbUrl?: string;
   imageAlt?: string;
   mediaType?: 'image' | 'video';
   mediaMime?: string;
@@ -15,6 +16,7 @@ export interface TimelineEntry {
   encryptedSizeKB: number;
   tags: string[];
   pHash?: string;
+  fileHash?: string;
   deviceId?: string;
   hearts?: number;
   heartedByElder?: boolean;

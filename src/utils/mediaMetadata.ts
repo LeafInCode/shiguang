@@ -225,18 +225,23 @@ function findMvhdInMoovBuffer(buf: ArrayBuffer): { date: string; time: string } 
   return null;
 }
 
+export interface BinarySliceReader {
+  size: number;
+  readSlice: (start: number, end: number) => Promise<ArrayBuffer>;
+}
+
 /**
- * Walks top-level MP4/MOV boxes via tiny File.slice hops without loading mdat into RAM.
+ * Walks top-level MP4/MOV boxes via tiny range hops without loading mdat into RAM.
  */
-export async function parseMp4CreationTimestamp(
-  blob: Blob
+export async function parseMp4CreationTimestampFromReader(
+  reader: BinarySliceReader
 ): Promise<{ date: string; time: string } | null> {
-  if (blob.size < 24) return null;
+  if (reader.size < 24) return null;
   let offset = 0;
   let hops = 0;
-  while (offset + 8 <= blob.size && hops < 64) {
+  while (offset + 8 <= reader.size && hops < 64) {
     hops += 1;
-    const headerBuf = await blob.slice(offset, offset + 16).arrayBuffer();
+    const headerBuf = await reader.readSlice(offset, Math.min(reader.size, offset + 16));
     if (headerBuf.byteLength < 8) break;
     const view = new DataView(headerBuf);
     let boxSize = view.getUint32(0, false);
@@ -247,18 +252,30 @@ export async function parseMp4CreationTimestamp(
       const lo = view.getUint32(12, false);
       boxSize = hi * 4294967296 + lo;
     } else if (boxSize === 0) {
-      boxSize = blob.size - offset;
+      boxSize = reader.size - offset;
     }
-    if (boxSize < 8 || offset + boxSize > blob.size + 1) break;
+    if (boxSize < 8 || offset + boxSize > reader.size + 1) break;
 
     if (boxType === 'moov') {
       const readLen = Math.min(boxSize, 1024 * 1024); // mvhd sits near start of moov
-      const moovBuf = await blob.slice(offset, offset + readLen).arrayBuffer();
+      const moovBuf = await reader.readSlice(offset, Math.min(reader.size, offset + readLen));
       return findMvhdInMoovBuffer(moovBuf);
     }
     offset += boxSize;
   }
   return null;
+}
+
+/**
+ * Walks top-level MP4/MOV boxes via tiny File.slice hops without loading mdat into RAM.
+ */
+export async function parseMp4CreationTimestamp(
+  blob: Blob
+): Promise<{ date: string; time: string } | null> {
+  return parseMp4CreationTimestampFromReader({
+    size: blob.size,
+    readSlice: (start, end) => blob.slice(start, end).arrayBuffer(),
+  });
 }
 
 export async function extractMediaCaptureDateTime(file: File): Promise<ExtractedMediaTimestamp> {

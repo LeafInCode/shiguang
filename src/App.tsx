@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Moon, Sun } from 'lucide-react';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import {
@@ -25,7 +25,12 @@ import {
   VaccineItem,
 } from './data/sandboxSeed';
 import { DEFAULT_SOLIDS, SolidFoodItem } from './data/solidsData';
-import { getTodayLocalStr, nowHHMM } from './utils/dateLocal';
+import {
+  computeBabyAgeTag,
+  formatMonthLabel,
+  getTodayLocalStr,
+  nowHHMM,
+} from './utils/dateLocal';
 import {
   deleteMediaRef,
   isIdbMediaRef,
@@ -36,20 +41,42 @@ import {
 import {
   LanSessionRole,
   ServerStats,
+  deleteServerItem,
+  extractServerMediaId,
+  fetchMediaRange,
   fetchServerState,
+  fetchServerVersions,
+  isServerMediaRef,
   loginWithPasscode,
   logoutLanSession,
   probeLanServer,
   pushCollection,
+  resolveMediaPlayUrl,
   sendElderInteractOnServer,
   setupFamilyPasscode,
+  subscribeServerEvents,
   updateElderPasscodeOnServer,
+  uploadMediaThumbToServer,
+  upsertServerItem,
 } from './utils/lanSync';
+import {
+  parseJpegExifTimestamp,
+  parseMp4CreationTimestampFromReader,
+} from './utils/mediaMetadata';
+import { createImageThumbnailBlob, createVideoPosterBlob } from './utils/mediaThumb';
+import { computeFastFileHashFromParts, computeImageDHash } from './utils/vaultCrypto';
 import { loadLocalState, saveLocalState } from './utils/storage';
 import { LanConnectionState } from './components/LanServerPanel';
-import { ParentSanctuary } from './components/ParentSanctuary';
-import { ElderGalleryView } from './components/ElderGalleryView';
-import { AdminConsoleView } from './components/AdminConsoleView';
+
+const ParentSanctuary = lazy(() =>
+  import('./components/ParentSanctuary').then((m) => ({ default: m.ParentSanctuary }))
+);
+const ElderGalleryView = lazy(() =>
+  import('./components/ElderGalleryView').then((m) => ({ default: m.ElderGalleryView }))
+);
+const AdminConsoleView = lazy(() =>
+  import('./components/AdminConsoleView').then((m) => ({ default: m.AdminConsoleView }))
+);
 
 type AppMode = 'parent' | 'elder' | 'admin';
 
@@ -191,13 +218,16 @@ export default function App() {
   const [lanBusy, setLanBusy] = useState(false);
   const [lanMessage, setLanMessage] = useState('');
   const [lanHydrated, setLanHydrated] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
   const [remoteApplySeq, setRemoteApplySeq] = useState(0);
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<{ seq: number; message: string } | null>(
     null
   );
   const versionsRef = useRef<Record<string, number>>({});
   const lastPushedJsonRef = useRef<Record<string, string>>({});
-  const prevLocalJsonRef = useRef<Record<string, string> | null>(null);
+  const lastPushedValRef = useRef<Record<string, unknown>>({});
+  const lastPersistedRef = useRef<Record<string, unknown> | null>(null);
+  const pendingLocalWritesRef = useRef<Map<string, unknown>>(new Map());
   const applyingRemoteRef = useRef(false);
   const silentSyncInFlightRef = useRef(false);
   const flushInFlightRef = useRef(false);
@@ -237,25 +267,18 @@ export default function App() {
     }
   };
 
+  function flushPendingLocalStorage() {
+    if (pendingLocalWritesRef.current.size === 0) return;
+    for (const [storageKey, val] of pendingLocalWritesRef.current.entries()) {
+      persist(storageKey, val);
+    }
+    pendingLocalWritesRef.current.clear();
+  }
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     persist(STORAGE_KEYS.theme, darkMode);
   }, [darkMode]);
-
-  useEffect(() => persist(STORAGE_KEYS.profile, profile), [profile]);
-  useEffect(() => persist(STORAGE_KEYS.trash, trashItems), [trashItems]);
-  useEffect(() => persist(STORAGE_KEYS.audit, auditLogs), [auditLogs]);
-  useEffect(() => persist(STORAGE_KEYS.timeline, timeline), [timeline]);
-  useEffect(() => persist(STORAGE_KEYS.careLogs, careLogs), [careLogs]);
-  useEffect(() => persist(STORAGE_KEYS.supplements, supplements), [supplements]);
-  useEffect(() => persist(STORAGE_KEYS.healthLogs, healthLogs), [healthLogs]);
-  useEffect(() => persist(STORAGE_KEYS.growth, growthRecords), [growthRecords]);
-  useEffect(() => persist(STORAGE_KEYS.vaccines, vaccines), [vaccines]);
-  useEffect(() => persist(STORAGE_KEYS.milestones, milestones), [milestones]);
-  useEffect(() => persist(STORAGE_KEYS.solids, solids), [solids]);
-  useEffect(() => persist(STORAGE_KEYS.checklist, checkedIds), [checkedIds]);
-  useEffect(() => persist(STORAGE_KEYS.tombstones, tombstones), [tombstones]);
-  useEffect(() => persist(STORAGE_KEYS.activeTimer, activeTimer), [activeTimer]);
 
   function getDeletedIdSet(extra?: DeletionTombstone[]): Set<string> {
     const cutoff = Date.now() - 30 * 86400000;
@@ -377,16 +400,13 @@ export default function App() {
 
   function applyRemoteCollections(collections: Record<string, { value: unknown; version: number }>) {
     applyingRemoteRef.current = true;
-    if (!prevLocalJsonRef.current) {
-      prevLocalJsonRef.current = {};
-    }
     const setIf = <T,>(key: string, setter: (v: T) => void) => {
       const rec = collections[key];
       if (!rec) return;
       const json = JSON.stringify(rec.value);
       versionsRef.current[key] = rec.version;
       lastPushedJsonRef.current[key] = json;
-      prevLocalJsonRef.current![key] = json;
+      lastPushedValRef.current[key] = rec.value;
       setter(rec.value as T);
     };
     setIf<BabyProfile>('profile', setProfile);
@@ -407,7 +427,7 @@ export default function App() {
       const json = JSON.stringify(normalized);
       versionsRef.current.activeTimer = rec.version;
       lastPushedJsonRef.current.activeTimer = json;
-      prevLocalJsonRef.current.activeTimer = json;
+      lastPushedValRef.current.activeTimer = normalized;
       setActiveTimer(normalized);
     }
     setRemoteApplySeq((seq) => seq + 1);
@@ -518,6 +538,7 @@ export default function App() {
             if (pushed.status === 'ok') {
               versionsRef.current[k] = pushed.record.version;
               lastPushedJsonRef.current[k] = JSON.stringify(v);
+              lastPushedValRef.current[k] = v;
               if (pendingSet.has(k)) mergedOfflineCount += 1;
             }
           }
@@ -562,7 +583,33 @@ export default function App() {
     }
     silentSyncInFlightRef.current = true;
     try {
-      const res = await fetchServerState();
+      const verRes = await fetchServerVersions();
+      if (!verRes.ok) {
+        if (verRes.authRequired) {
+          setLanStatus('auth-required');
+          setLanHydrated(false);
+        }
+        return;
+      }
+      setLanStats(verRes.stats);
+
+      const localMap = getLocalSyncMap();
+      const changedKeys: string[] = [];
+      for (const [k, remoteVer] of Object.entries(verRes.versions)) {
+        if (versionsRef.current[k] === remoteVer) continue;
+        const isDirtyLocally =
+          lanRole === 'admin' &&
+          !Object.is(lastPushedValRef.current[k], localMap[k]) &&
+          lastPushedJsonRef.current[k] !== undefined &&
+          lastPushedJsonRef.current[k] !== JSON.stringify(localMap[k]);
+        if (!isDirtyLocally) {
+          changedKeys.push(k);
+        }
+      }
+
+      if (changedKeys.length === 0) return;
+
+      const res = await fetchServerState(changedKeys);
       if (!res.ok) {
         if (res.authRequired) {
           setLanStatus('auth-required');
@@ -570,15 +617,10 @@ export default function App() {
         }
         return;
       }
-      const localMap = getLocalSyncMap();
+
       const updatedCollections: Record<string, { value: unknown; version: number }> = {};
       let hasUpdates = false;
       for (const [k, rec] of Object.entries(res.collections)) {
-        const isDirtyLocally =
-          lanRole === 'admin' &&
-          lastPushedJsonRef.current[k] !== undefined &&
-          lastPushedJsonRef.current[k] !== JSON.stringify(localMap[k]);
-        if (isDirtyLocally) continue;
         if (versionsRef.current[k] !== rec.version) {
           updatedCollections[k] = rec;
           hasUpdates = true;
@@ -610,16 +652,87 @@ export default function App() {
     }
   }
 
+  function detectSingleArrayDelta(
+    prevArr: unknown,
+    nextArr: unknown
+  ):
+    | { op: 'upsert'; item: { id: string } & Record<string, unknown> }
+    | { op: 'delete'; id: string }
+    | null {
+    if (!Array.isArray(prevArr) || !Array.isArray(nextArr)) return null;
+    if (Math.abs(prevArr.length - nextArr.length) > 1) return null;
+
+    const prevMap = new Map<string, unknown>();
+    for (const x of prevArr) {
+      if (!x || typeof x !== 'object' || typeof (x as { id?: unknown }).id !== 'string') return null;
+      prevMap.set((x as { id: string }).id, x);
+    }
+    const nextMap = new Map<string, unknown>();
+    for (const x of nextArr) {
+      if (!x || typeof x !== 'object' || typeof (x as { id?: unknown }).id !== 'string') return null;
+      nextMap.set((x as { id: string }).id, x);
+    }
+
+    let addedOrChanged: ({ id: string } & Record<string, unknown>) | null = null;
+    let removedId: string | null = null;
+
+    for (const [id, nextItem] of nextMap) {
+      const prevItem = prevMap.get(id);
+      if (
+        prevItem === undefined ||
+        (!Object.is(prevItem, nextItem) && JSON.stringify(prevItem) !== JSON.stringify(nextItem))
+      ) {
+        if (addedOrChanged) return null;
+        addedOrChanged = nextItem as { id: string } & Record<string, unknown>;
+      }
+    }
+    for (const id of prevMap.keys()) {
+      if (!nextMap.has(id)) {
+        if (removedId) return null;
+        removedId = id;
+      }
+    }
+
+    if (addedOrChanged && !removedId) {
+      return { op: 'upsert', item: addedOrChanged };
+    }
+    if (removedId && !addedOrChanged) {
+      return { op: 'delete', id: removedId };
+    }
+    return null;
+  }
+
   async function pushWithConflictRetry(
     key: string,
     value: unknown,
     force = false,
     keepalive = false
   ): Promise<'ok' | 'auth-required' | 'forbidden' | 'offline'> {
+    if (!force && !keepalive && (key === 'timeline' || key === 'careLogs')) {
+      const delta = detectSingleArrayDelta(lastPushedValRef.current[key], value);
+      if (delta) {
+        const deltaRes =
+          delta.op === 'upsert'
+            ? await upsertServerItem(key, delta.item, versionsRef.current[key], false)
+            : await deleteServerItem(key, delta.id, versionsRef.current[key], false);
+        if (deltaRes.status === 'ok') {
+          versionsRef.current[key] = deltaRes.version;
+          lastPushedJsonRef.current[key] = JSON.stringify(value);
+          lastPushedValRef.current[key] = value;
+          return 'ok';
+        }
+        if (deltaRes.status === 'auth-required') return 'auth-required';
+        if (deltaRes.status === 'forbidden') return 'forbidden';
+        if (deltaRes.status === 'offline') return 'offline';
+        // On conflict, fall through cleanly to full merge + retry
+      }
+    }
+
     const result = await pushCollection(key, value, versionsRef.current[key], force, keepalive);
     if (result.status === 'ok') {
       versionsRef.current[key] = result.record.version;
       lastPushedJsonRef.current[key] = JSON.stringify(value);
+      lastPushedValRef.current[key] = value;
       return 'ok';
     }
     if (result.status === 'conflict') {
@@ -630,6 +743,7 @@ export default function App() {
         if (retry.status === 'ok') {
           versionsRef.current[key] = retry.record.version;
           lastPushedJsonRef.current[key] = JSON.stringify(merged);
+          lastPushedValRef.current[key] = merged;
           applyRemoteCollections({ [key]: { value: merged, version: retry.record.version } });
           return 'ok';
         }
@@ -695,9 +809,14 @@ export default function App() {
       syncContextRef.current;
     if (status !== 'connected' || !hydrated || role !== 'admin') return;
 
-    const dirtyEntries = Object.entries(localMap).filter(
-      ([k, v]) => lastPushedJsonRef.current[k] !== JSON.stringify(v)
-    );
+    const dirtyEntries = Object.entries(localMap).filter(([k, v]) => {
+      if (Object.is(lastPushedValRef.current[k], v)) return false;
+      if (lastPushedJsonRef.current[k] === JSON.stringify(v)) {
+        lastPushedValRef.current[k] = v;
+        return false;
+      }
+      return true;
+    });
     if (dirtyEntries.length === 0) return;
 
     if (flushInFlightRef.current) {
@@ -783,36 +902,114 @@ export default function App() {
     applyingRemoteRef.current = false;
   }, [remoteApplySeq]);
 
-  // Background silent auto-refresh when returning to foreground or every 25s
+  // Real-time SSE push subscription + foreground resume + adaptive fallback heartbeat
+  const silentPullRef = useRef(silentPullLatest);
+  silentPullRef.current = silentPullLatest;
+
   useEffect(() => {
-    if (lanStatus !== 'connected' || !lanHydrated) return;
+    if (lanStatus !== 'connected' || !lanHydrated) {
+      setSseConnected(false);
+      return;
+    }
+    let coalesceTimer: number | null = null;
+    const unsubscribe = subscribeServerEvents({
+      onStateChange: ({ key, version, op, item, itemId }) => {
+        if (versionsRef.current[key] === version) return;
+
+        // Instant zero-roundtrip SSE patch when exactly 1 row changed sequentially and local has no unsynced edits
+        if (
+          (key === 'timeline' || key === 'careLogs') &&
+          versionsRef.current[key] === version - 1 &&
+          !applyingRemoteRef.current &&
+          op
+        ) {
+          const currentLocal = syncContextRef.current.localMap[key];
+          const isDirtyLocally =
+            lanRole === 'admin' &&
+            !Object.is(lastPushedValRef.current[key], currentLocal) &&
+            lastPushedJsonRef.current[key] !== undefined &&
+            lastPushedJsonRef.current[key] !== JSON.stringify(currentLocal);
+
+          if (!isDirtyLocally && Array.isArray(currentLocal)) {
+            if (op === 'upsert' && item && typeof item.id === 'string') {
+              const typedItem = item as { id: string };
+              const prevArr = currentLocal as Array<{ id: string }>;
+              const exists = prevArr.some((x) => x.id === typedItem.id);
+              const nextArr = exists
+                ? prevArr.map((x) => (x.id === typedItem.id ? typedItem : x))
+                : [typedItem, ...prevArr];
+              applyRemoteCollections({ [key]: { value: nextArr, version } });
+              setLanLastSyncedAt(nowTimeStr());
+              setRemoteSyncNotice((prev) => ({
+                seq: (prev?.seq ?? 0) + 1,
+                message: '已同步家人最新记录',
+              }));
+              return;
+            }
+            if (op === 'delete' && itemId) {
+              const prevArr = currentLocal as Array<{ id: string }>;
+              const nextArr = prevArr.filter((x) => x.id !== itemId);
+              applyRemoteCollections({ [key]: { value: nextArr, version } });
+              setLanLastSyncedAt(nowTimeStr());
+              setRemoteSyncNotice((prev) => ({
+                seq: (prev?.seq ?? 0) + 1,
+                message: '已同步家人最新记录',
+              }));
+              return;
+            }
+          }
+        }
+
+        if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
+        coalesceTimer = window.setTimeout(() => {
+          coalesceTimer = null;
+          void silentPullRef.current();
+        }, 90);
+      },
+      onConnectionChange: (ok) => setSseConnected(ok),
+      onAuthRequired: () => {
+        setSseConnected(false);
+        setLanStatus('auth-required');
+        setLanHydrated(false);
+      },
+    });
+
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void silentPullLatest();
+        void silentPullRef.current();
       }
     };
-    const onFocus = () => void silentPullLatest();
-    const timer = window.setInterval(() => {
-      void silentPullLatest();
-    }, 25000);
+    const onFocus = () => void silentPullRef.current();
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onFocus);
     return () => {
-      window.clearInterval(timer);
+      unsubscribe();
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onFocus);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lanStatus, lanHydrated, lanBusy, lanRole]);
+  }, [lanStatus, lanHydrated, lanRole]);
 
-  // Flush pending local edits immediately if user refreshes, closes tab, or backgrounds app
+  // Adaptive safety fallback polling: 120s quiet keepalive when SSE is active, 25s while reconnecting
+  useEffect(() => {
+    if (lanStatus !== 'connected' || !lanHydrated) return;
+    const intervalMs = sseConnected ? 120000 : 25000;
+    const timer = window.setInterval(() => {
+      void silentPullRef.current();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [lanStatus, lanHydrated, sseConnected]);
+
+  // Flush pending local writes + dirty remote edits immediately if user refreshes, closes tab, or backgrounds app
   useEffect(() => {
     const onHide = () => {
       if (document.visibilityState === 'hidden') {
+        flushPendingLocalStorage();
         void flushDirtyCollections(true);
       }
     };
     const onPageHide = () => {
+      flushPendingLocalStorage();
       void flushDirtyCollections(true);
     };
     document.addEventListener('visibilitychange', onHide);
@@ -824,36 +1021,57 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Track offline user edits so reconnecting merges instead of overwriting local records
+  // Unified O(1) reference-checked debounced localStorage persistence + offline dirty tracker
   useEffect(() => {
-    const localMap = getLocalSyncMap();
-    if (!prevLocalJsonRef.current) {
-      const initial: Record<string, string> = {};
-      for (const [k, v] of Object.entries(localMap)) {
-        initial[k] = JSON.stringify(v);
-      }
-      prevLocalJsonRef.current = initial;
+    const tracked: Array<[string, unknown, string, boolean]> = [
+      ['profile', profile, STORAGE_KEYS.profile, true],
+      ['careLogs', careLogs, STORAGE_KEYS.careLogs, true],
+      ['timeline', timeline, STORAGE_KEYS.timeline, true],
+      ['supplements', supplements, STORAGE_KEYS.supplements, true],
+      ['healthLogs', healthLogs, STORAGE_KEYS.healthLogs, true],
+      ['growthRecords', growthRecords, STORAGE_KEYS.growth, true],
+      ['vaccines', vaccines, STORAGE_KEYS.vaccines, true],
+      ['milestones', milestones, STORAGE_KEYS.milestones, true],
+      ['solids', solids, STORAGE_KEYS.solids, true],
+      ['trashItems', trashItems, STORAGE_KEYS.trash, true],
+      ['auditLogs', auditLogs, STORAGE_KEYS.audit, true],
+      ['tombstones', tombstones, STORAGE_KEYS.tombstones, true],
+      ['activeTimer', activeTimer, STORAGE_KEYS.activeTimer, true],
+      ['checklist', checkedIds, STORAGE_KEYS.checklist, false],
+    ];
+
+    if (!lastPersistedRef.current) {
+      const initial: Record<string, unknown> = {};
+      for (const [k, val] of tracked) initial[k] = val;
+      lastPersistedRef.current = initial;
       return;
     }
 
-    const changedKeys: string[] = [];
-    for (const [k, v] of Object.entries(localMap)) {
-      const json = JSON.stringify(v);
-      if (prevLocalJsonRef.current[k] !== json) {
-        prevLocalJsonRef.current[k] = json;
-        changedKeys.push(k);
+    const changedOfflineKeys: string[] = [];
+    for (const [k, val, storageKey, syncable] of tracked) {
+      if (!Object.is(lastPersistedRef.current[k], val)) {
+        lastPersistedRef.current[k] = val;
+        pendingLocalWritesRef.current.set(storageKey, val);
+        if (syncable) changedOfflineKeys.push(k);
       }
     }
+
     if (
-      changedKeys.length > 0 &&
+      changedOfflineKeys.length > 0 &&
       !applyingRemoteRef.current &&
       lanRole === 'admin' &&
       (lanStatus !== 'connected' || !lanHydrated)
     ) {
       const existing = loadLocalState<string[]>(STORAGE_KEYS.pendingOfflineKeys, []);
-      const next = Array.from(new Set([...existing, ...changedKeys]));
+      const next = Array.from(new Set([...existing, ...changedOfflineKeys]));
       saveLocalState(STORAGE_KEYS.pendingOfflineKeys, next);
     }
+
+    if (pendingLocalWritesRef.current.size === 0) return;
+    const persistTimer = window.setTimeout(() => {
+      flushPendingLocalStorage();
+    }, 400);
+    return () => window.clearTimeout(persistTimer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     lanStatus,
@@ -872,6 +1090,7 @@ export default function App() {
     auditLogs,
     tombstones,
     activeTimer,
+    checkedIds,
   ]);
 
   // Debounced auto-sync to local SQLite server when connected and hydrated (admin role only)
@@ -909,6 +1128,228 @@ export default function App() {
       (e.imageUrl && (e.imageUrl.startsWith('data:image/') || e.imageUrl.startsWith('data:video/')))
   ).length;
 
+  // Idle 1-by-1 background thumbnail & perceptual hash backfill for existing server photos & videos
+  const thumbBackfillTriedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (lanStatus !== 'connected' || !lanHydrated || lanRole !== 'admin') return;
+    const candidates = timeline.filter((e) => {
+      if (!e.imageUrl || !isServerMediaRef(e.imageUrl)) return false;
+      if (thumbBackfillTriedRef.current.has(e.id)) return false;
+      const isVid = e.mediaType === 'video' || e.imageUrl.startsWith('/api/media/vid_');
+      return !e.thumbUrl || (!isVid && !e.pHash);
+    });
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    const runBackfill = async () => {
+      for (const entry of candidates) {
+        if (cancelled) break;
+        if (document.visibilityState === 'hidden') {
+          await new Promise((r) => window.setTimeout(r, 1500));
+          continue;
+        }
+        thumbBackfillTriedRef.current.add(entry.id);
+        const rawUrl = entry.imageUrl!;
+        const mediaId = extractServerMediaId(rawUrl);
+        const playUrl = resolveMediaPlayUrl(rawUrl);
+        if (!mediaId || !playUrl) continue;
+
+        try {
+          const isVideo = entry.mediaType === 'video' || rawUrl.startsWith('/api/media/vid_');
+          let nextThumbUrl = entry.thumbUrl;
+          let nextPHash = entry.pHash;
+
+          if (!nextThumbUrl) {
+            let thumbBlob: Blob | null = null;
+            if (isVideo) {
+              thumbBlob = await createVideoPosterBlob(playUrl, 720, 0.8);
+            } else {
+              const generated = await createImageThumbnailBlob(playUrl, 720, 0.82);
+              thumbBlob = generated?.blob ?? null;
+            }
+            if (cancelled || !thumbBlob) continue;
+            if (!isVideo && !nextPHash) {
+              const objUrl = URL.createObjectURL(thumbBlob);
+              try {
+                nextPHash = await computeImageDHash(objUrl);
+              } catch {
+                // Keep empty if browser cannot decode
+              } finally {
+                URL.revokeObjectURL(objUrl);
+              }
+            }
+            const res = await uploadMediaThumbToServer(mediaId, thumbBlob);
+            if (res.ok) {
+              nextThumbUrl = res.url;
+            }
+          } else if (!isVideo && !nextPHash) {
+            const thumbPlayUrl = resolveMediaPlayUrl(nextThumbUrl);
+            if (thumbPlayUrl) {
+              try {
+                nextPHash = await computeImageDHash(thumbPlayUrl);
+              } catch {
+                // Skip failed pHash computation silently
+              }
+            }
+          }
+
+          if (!cancelled && (nextThumbUrl !== entry.thumbUrl || nextPHash !== entry.pHash)) {
+            setTimeline((prev) =>
+              prev.map((item) =>
+                item.id === entry.id
+                  ? {
+                      ...item,
+                      thumbUrl: item.thumbUrl || nextThumbUrl,
+                      pHash: item.pHash || nextPHash,
+                    }
+                  : item
+              )
+            );
+          }
+        } catch {
+          // Skip failed item quietly
+        }
+        await new Promise((r) => window.setTimeout(r, 350));
+      }
+    };
+
+    const startTimer = window.setTimeout(() => {
+      void runBackfill();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
+    };
+  }, [lanStatus, lanHydrated, lanRole, timeline]);
+
+  async function handleCalibrateLegacyMedia() {
+    if (lanStatus !== 'connected' || lanRole !== 'admin') return;
+    setLanBusy(true);
+    setLanMessage('');
+    let scannedCount = 0;
+    let calibratedTimeCount = 0;
+    let hashBackfilledCount = 0;
+
+    try {
+      const updates = new Map<string, Partial<TimelineEntry>>();
+
+      for (const entry of timeline) {
+        if (!entry.imageUrl || !isServerMediaRef(entry.imageUrl)) continue;
+        const rawUrl = entry.imageUrl;
+        const isVideo = entry.mediaType === 'video' || rawUrl.startsWith('/api/media/vid_');
+        const canCheckTime = isVideo || entry.exifStripped === false;
+        const needsFileHash = !entry.fileHash;
+        if (!canCheckTime && !needsFileHash) continue;
+
+        scannedCount += 1;
+        setLanMessage(`正在校验第 ${scannedCount} 项老原图/视频头部信息…`);
+
+        const headRange = await fetchMediaRange(rawUrl, 0, 131071);
+        if (!headRange) continue;
+
+        const totalSize = headRange.totalSize;
+        const patch: Partial<TimelineEntry> = {};
+
+        if (canCheckTime) {
+          let parsed: { date: string; time: string } | null = null;
+          if (isVideo) {
+            parsed = await parseMp4CreationTimestampFromReader({
+              size: totalSize,
+              readSlice: async (start, end) => {
+                if (end <= headRange.buffer.byteLength) {
+                  return headRange.buffer.slice(start, end);
+                }
+                const ranged = await fetchMediaRange(rawUrl, start, Math.min(totalSize - 1, end - 1));
+                return ranged ? ranged.buffer : new ArrayBuffer(0);
+              },
+            }).catch(() => null);
+          } else {
+            parsed = parseJpegExifTimestamp(headRange.buffer);
+          }
+
+          if (parsed && (entry.date !== parsed.date || (entry.time || '') !== parsed.time)) {
+            patch.date = parsed.date;
+            patch.time = parsed.time;
+            patch.monthLabel = formatMonthLabel(parsed.date);
+            patch.ageTag = profile.birthDate
+              ? computeBabyAgeTag(profile.birthDate, parsed.date)
+              : entry.ageTag;
+            calibratedTimeCount += 1;
+          }
+        }
+
+        if (needsFileHash && totalSize > 0) {
+          const chunk = 65536;
+          if (totalSize <= chunk * 3) {
+            if (headRange.buffer.byteLength >= totalSize) {
+              patch.fileHash = computeFastFileHashFromParts(totalSize, [
+                new Uint8Array(headRange.buffer, 0, totalSize),
+              ]);
+              hashBackfilledCount += 1;
+            } else {
+              const tailRange = await fetchMediaRange(
+                rawUrl,
+                headRange.buffer.byteLength,
+                totalSize - 1
+              );
+              if (tailRange) {
+                patch.fileHash = computeFastFileHashFromParts(totalSize, [
+                  new Uint8Array(headRange.buffer),
+                  new Uint8Array(tailRange.buffer),
+                ]);
+                hashBackfilledCount += 1;
+              }
+            }
+          } else {
+            const headPart = new Uint8Array(headRange.buffer, 0, chunk);
+            const midStart = Math.max(0, Math.floor(totalSize / 2) - Math.floor(chunk / 2));
+            const tailStart = Math.max(0, totalSize - chunk);
+            const [midRange, tailRange] = await Promise.all([
+              fetchMediaRange(rawUrl, midStart, midStart + chunk - 1),
+              fetchMediaRange(rawUrl, tailStart, totalSize - 1),
+            ]);
+            if (midRange && tailRange) {
+              patch.fileHash = computeFastFileHashFromParts(totalSize, [
+                headPart,
+                new Uint8Array(midRange.buffer),
+                new Uint8Array(tailRange.buffer),
+              ]);
+              hashBackfilledCount += 1;
+            }
+          }
+        }
+
+        if (Object.keys(patch).length > 0) {
+          updates.set(entry.id, patch);
+        }
+      }
+
+      if (updates.size > 0) {
+        setTimeline((prev) =>
+          prev.map((item) => {
+            const patch = updates.get(item.id);
+            return patch ? { ...item, ...patch } : item;
+          })
+        );
+        addAudit(
+          '校准老影像时间与指纹',
+          `检查 ${scannedCount} 项：修正 ${calibratedTimeCount} 条拍摄时间，补充 ${hashBackfilledCount} 条文件指纹`
+        );
+        setLanMessage(
+          `已完成扫描 ${scannedCount} 项：校准 ${calibratedTimeCount} 条拍摄时间，补充 ${hashBackfilledCount} 条去重文件指纹。`
+        );
+      } else {
+        setLanMessage(
+          scannedCount > 0
+            ? `已检查 ${scannedCount} 项，所有原图与视频的时间及指纹均已一致。`
+            : '当前相册中暂无需要校验的主机老影像。'
+        );
+      }
+    } finally {
+      setLanBusy(false);
+    }
+  }
+
   async function handleMigrateLocalPhotos() {
     if (lanStatus !== 'connected' || lanRole !== 'admin') return;
     setLanBusy(true);
@@ -923,11 +1364,16 @@ export default function App() {
         ) {
           const payload = await loadMediaBlobForUpload(entry.imageUrl);
           if (payload instanceof Blob) {
-            const saved = await saveMediaFile(entry.id, payload);
+            const isVid = payload.type.startsWith('video/') || entry.mediaType === 'video';
+            const thumbBlob = isVid
+              ? await createVideoPosterBlob(payload, 720, 0.82)
+              : (await createImageThumbnailBlob(payload, 720, 0.82))?.blob ?? null;
+            const saved = await saveMediaFile(entry.id, payload, undefined, thumbBlob);
             if (saved.ref.startsWith('/api/media/')) {
               nextTimeline.push({
                 ...entry,
                 imageUrl: saved.ref,
+                thumbUrl: saved.thumbRef,
                 mediaType: saved.mediaKind,
                 mediaMime: saved.mime,
               });
@@ -1644,138 +2090,147 @@ export default function App() {
           </div>
         )}
 
-        {mode === 'parent' && (
-          <ParentSanctuary
-            profile={profile}
-            todayStr={todayStr}
-            activeTimer={activeTimer}
-            onChangeActiveTimer={setActiveTimer}
-            remoteSyncNotice={remoteSyncNotice}
-            isDemoProfile={isDemoProfile}
-            onStartFreshFromHome={handleStartFresh}
-            onDismissDemoHint={() => {
-              setDemoHintDismissed(true);
-              saveLocalState(STORAGE_KEYS.demoHintDismissed, true);
-            }}
-            timeline={timeline}
-            careLogs={careLogs}
-            supplements={supplements}
-            healthLogs={healthLogs}
-            growthRecords={growthRecords}
-            vaccines={vaccines}
-            milestones={milestones}
-            solids={solids}
-            onChangeProfile={handleChangeProfile}
-            onChangeSupplements={setSupplements}
-            onChangeSolids={setSolids}
-            onAddHealthLog={handleAddHealthLog}
-            onDeleteHealthLog={handleDeleteHealthLog}
-            onAddTimeline={handleAddTimeline}
-            onUpdateTimeline={handleUpdateTimeline}
-            onToggleHeart={handleToggleHeart}
-            onDeleteTimeline={handleDeleteTimeline}
-            onRestoreTimelineById={handleRestoreTimelineById}
-            onAddCareLog={handleAddCareLog}
-            onUpdateCareLog={handleUpdateCareLog}
-            onDeleteCareLog={handleDeleteCareLog}
-            onRestoreCareLogById={handleRestoreCareLogById}
-            onAddGrowth={handleAddGrowth}
-            onUpdateGrowth={handleUpdateGrowth}
-            onDeleteGrowth={handleDeleteGrowth}
-            onToggleVaccine={handleToggleVaccine}
-            onToggleMilestone={handleToggleMilestone}
-            onSaveVaccine={handleSaveVaccine}
-            onDeleteVaccine={handleDeleteVaccine}
-            onSaveMilestone={handleSaveMilestone}
-            onDeleteMilestone={handleDeleteMilestone}
-            onOpenAdmin={() => switchMode('admin')}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="max-w-[1120px] mx-auto px-4 sm:px-6 md:px-10 py-16 text-center text-xs text-[var(--ink-muted)]">
+              正在加载空间视图…
+            </div>
+          }
+        >
+          {mode === 'parent' && (
+            <ParentSanctuary
+              profile={profile}
+              todayStr={todayStr}
+              activeTimer={activeTimer}
+              onChangeActiveTimer={setActiveTimer}
+              remoteSyncNotice={remoteSyncNotice}
+              isDemoProfile={isDemoProfile}
+              onStartFreshFromHome={handleStartFresh}
+              onDismissDemoHint={() => {
+                setDemoHintDismissed(true);
+                saveLocalState(STORAGE_KEYS.demoHintDismissed, true);
+              }}
+              timeline={timeline}
+              careLogs={careLogs}
+              supplements={supplements}
+              healthLogs={healthLogs}
+              growthRecords={growthRecords}
+              vaccines={vaccines}
+              milestones={milestones}
+              solids={solids}
+              onChangeProfile={handleChangeProfile}
+              onChangeSupplements={setSupplements}
+              onChangeSolids={setSolids}
+              onAddHealthLog={handleAddHealthLog}
+              onDeleteHealthLog={handleDeleteHealthLog}
+              onAddTimeline={handleAddTimeline}
+              onUpdateTimeline={handleUpdateTimeline}
+              onToggleHeart={handleToggleHeart}
+              onDeleteTimeline={handleDeleteTimeline}
+              onRestoreTimelineById={handleRestoreTimelineById}
+              onAddCareLog={handleAddCareLog}
+              onUpdateCareLog={handleUpdateCareLog}
+              onDeleteCareLog={handleDeleteCareLog}
+              onRestoreCareLogById={handleRestoreCareLogById}
+              onAddGrowth={handleAddGrowth}
+              onUpdateGrowth={handleUpdateGrowth}
+              onDeleteGrowth={handleDeleteGrowth}
+              onToggleVaccine={handleToggleVaccine}
+              onToggleMilestone={handleToggleMilestone}
+              onSaveVaccine={handleSaveVaccine}
+              onDeleteVaccine={handleDeleteVaccine}
+              onSaveMilestone={handleSaveMilestone}
+              onDeleteMilestone={handleDeleteMilestone}
+              onOpenAdmin={() => switchMode('admin')}
+            />
+          )}
 
-        {mode === 'elder' && (
-          <ElderGalleryView
-            profile={profile}
-            timeline={timeline}
-            growthRecords={growthRecords}
-            onToggleHeart={handleToggleHeart}
-            onAddFamilyNote={handleAddFamilyNote}
-          />
-        )}
+          {mode === 'elder' && (
+            <ElderGalleryView
+              profile={profile}
+              timeline={timeline}
+              growthRecords={growthRecords}
+              onToggleHeart={handleToggleHeart}
+              onAddFamilyNote={handleAddFamilyNote}
+            />
+          )}
 
-        {mode === 'admin' && (
-          <AdminConsoleView
-            profile={profile}
-            onChangeProfile={handleChangeProfile}
-            trashItems={trashItems}
-            onRestoreTrash={handleRestoreTrash}
-            onPurgeTrash={handlePurgeTrash}
-            auditLogs={auditLogs}
-            getVaultSnapshot={getVaultSnapshot}
-            onRestoreSnapshot={handleRestoreSnapshot}
-            onAudit={(action, detail) => addAudit(action, detail)}
-            checkedIds={checkedIds}
-            onToggleCheck={(id) =>
-              setCheckedIds((prev) =>
-                prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-              )
-            }
-            onResetAllDemo={handleResetDemo}
-            onStartFresh={handleStartFresh}
-            lanServer={{
-              status: lanStatus,
-              needsSetup: lanNeedsSetup,
-              authEnabled: lanAuthEnabled,
-              elderPasscodeEnabled: lanElderPasscodeEnabled,
-              envPasscode: lanEnvPasscode,
-              stats: lanStats,
-              lastSyncedAt: lanLastSyncedAt,
-              busy: lanBusy,
-              statusMessage: lanMessage,
-              pendingLocalPhotoCount,
-              onSetupPasscode: async (passcode) => {
-                const res = await setupFamilyPasscode(passcode);
-                if (res.ok) {
-                  setLanAuthEnabled(true);
-                  setLanNeedsSetup(false);
-                  setLanStatus('connected');
-                  applySessionRole(res.role);
-                  await pullAllFromServer(true);
-                }
-                return res;
-              },
-              onUpdateElderPasscode: async (passcode) => {
-                const res = await updateElderPasscodeOnServer(passcode);
-                if (res.ok) {
-                  setLanElderPasscodeEnabled(res.enabled);
-                }
-                return res;
-              },
-              onLogin: async (passcode) => {
-                const res = await loginWithPasscode(passcode);
-                if (res.ok) {
-                  applySessionRole(res.role);
-                  await pullAllFromServer(true);
-                }
-                return res;
-              },
-              onLogout: async () => {
-                await logoutLanSession();
-                setLanHydrated(false);
-                setLanRole('admin');
-                const urlLocked = getInitialViewParam() === 'elder';
-                setElderLockedView(urlLocked);
-                if (!urlLocked) {
-                  setMode('parent');
-                }
-                await refreshLanConnection();
-              },
-              onPushAll: () => pushAllToServer(true),
-              onPullAll: () => pullAllFromServer(false),
-              onMigratePhotos: handleMigrateLocalPhotos,
-              onRefreshStatus: refreshLanConnection,
-            }}
-          />
-        )}
+          {mode === 'admin' && (
+            <AdminConsoleView
+              profile={profile}
+              onChangeProfile={handleChangeProfile}
+              trashItems={trashItems}
+              onRestoreTrash={handleRestoreTrash}
+              onPurgeTrash={handlePurgeTrash}
+              auditLogs={auditLogs}
+              getVaultSnapshot={getVaultSnapshot}
+              onRestoreSnapshot={handleRestoreSnapshot}
+              onAudit={(action, detail) => addAudit(action, detail)}
+              checkedIds={checkedIds}
+              onToggleCheck={(id) =>
+                setCheckedIds((prev) =>
+                  prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                )
+              }
+              onResetAllDemo={handleResetDemo}
+              onStartFresh={handleStartFresh}
+              lanServer={{
+                status: lanStatus,
+                needsSetup: lanNeedsSetup,
+                authEnabled: lanAuthEnabled,
+                elderPasscodeEnabled: lanElderPasscodeEnabled,
+                envPasscode: lanEnvPasscode,
+                stats: lanStats,
+                lastSyncedAt: lanLastSyncedAt,
+                busy: lanBusy,
+                statusMessage: lanMessage,
+                pendingLocalPhotoCount,
+                onSetupPasscode: async (passcode) => {
+                  const res = await setupFamilyPasscode(passcode);
+                  if (res.ok) {
+                    setLanAuthEnabled(true);
+                    setLanNeedsSetup(false);
+                    setLanStatus('connected');
+                    applySessionRole(res.role);
+                    await pullAllFromServer(true);
+                  }
+                  return res;
+                },
+                onUpdateElderPasscode: async (passcode) => {
+                  const res = await updateElderPasscodeOnServer(passcode);
+                  if (res.ok) {
+                    setLanElderPasscodeEnabled(res.enabled);
+                  }
+                  return res;
+                },
+                onLogin: async (passcode) => {
+                  const res = await loginWithPasscode(passcode);
+                  if (res.ok) {
+                    applySessionRole(res.role);
+                    await pullAllFromServer(true);
+                  }
+                  return res;
+                },
+                onLogout: async () => {
+                  await logoutLanSession();
+                  setLanHydrated(false);
+                  setLanRole('admin');
+                  const urlLocked = getInitialViewParam() === 'elder';
+                  setElderLockedView(urlLocked);
+                  if (!urlLocked) {
+                    setMode('parent');
+                  }
+                  await refreshLanConnection();
+                },
+                onPushAll: () => pushAllToServer(true),
+                onPullAll: () => pullAllFromServer(false),
+                onMigratePhotos: handleMigrateLocalPhotos,
+                onCalibrateLegacyMedia: handleCalibrateLegacyMedia,
+                onRefreshStatus: refreshLanConnection,
+              }}
+            />
+          )}
+        </Suspense>
       </main>
 
       <footer className="border-t border-[var(--border)] bg-[var(--surface-muted)]/35">

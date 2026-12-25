@@ -231,3 +231,57 @@ export function dHashSimilarityPercent(hashA: string, hashB: string): number {
   const dist = hammingDistanceHex(hashA, hashB);
   return Math.max(0, Math.round(((64 - dist) / 64) * 100));
 }
+
+function fnv1aHex64(bytes: Uint8Array, seedHi = 0xcbf29ce4, seedLo = 0x84222325): string {
+  // Dual 32-bit FNV-1a accumulators -> fast deterministic 16-hex fingerprint even on non-HTTPS LAN
+  let h1 = seedHi >>> 0;
+  let h2 = seedLo >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= b ^ ((i & 0xff) * 31);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`.toUpperCase();
+}
+
+export function computeFastFileHashFromParts(totalSize: number, parts: Uint8Array[]): string {
+  let mergedLen = 8;
+  for (const p of parts) mergedLen += p.length;
+  const combined = new Uint8Array(mergedLen);
+  const view = new DataView(combined.buffer);
+  view.setUint32(0, Math.floor(totalSize / 4294967296), false);
+  view.setUint32(4, totalSize >>> 0, false);
+  let offset = 8;
+  for (const p of parts) {
+    combined.set(p, offset);
+    offset += p.length;
+  }
+  return `S${totalSize.toString(36).toUpperCase()}-${fnv1aHex64(combined)}`;
+}
+
+/**
+ * Computes a deterministic <2ms file fingerprint from size + head/mid/tail 64KB slices.
+ * Works offline and on plain HTTP LAN without reading entire multi-hundred-MB videos into RAM.
+ */
+export async function computeFastFileHash(file: Blob): Promise<string> {
+  const chunk = 65536;
+  const size = file.size;
+  if (size <= chunk * 3) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    return computeFastFileHashFromParts(size, [buf]);
+  }
+  const midStart = Math.max(0, Math.floor(size / 2) - Math.floor(chunk / 2));
+  const tailStart = Math.max(0, size - chunk);
+  const [head, mid, tail] = await Promise.all([
+    file.slice(0, chunk).arrayBuffer(),
+    file.slice(midStart, midStart + chunk).arrayBuffer(),
+    file.slice(tailStart, size).arrayBuffer(),
+  ]);
+  return computeFastFileHashFromParts(size, [
+    new Uint8Array(head),
+    new Uint8Array(mid),
+    new Uint8Array(tail),
+  ]);
+}
