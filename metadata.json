@@ -1,0 +1,6 @@
+{
+  "name": "拾光档案 · 私密育儿手记拆解与安全评估",
+  "description": "面向希望自建私密育儿空间的家庭：深度拆解亲宝宝核心功能、内置四大 MVP 交互沙盒、提供真实本地 AES-256-GCM 加密实验室与小米 10 Pro（Termux + Ubuntu）部署蓝图。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
