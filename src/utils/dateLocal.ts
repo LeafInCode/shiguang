@@ -62,3 +62,78 @@ export function getMinutesSinceEvent(dateYmd: string, hhmm: string, nowMs = Date
   const eventTime = new Date(y, mo - 1, d, h || 0, m || 0, 0).getTime();
   return Math.floor((nowMs - eventTime) / 60000);
 }
+
+export function computeBabyAgeTag(birthDateYmd: string | undefined, targetDateYmd: string): string {
+  if (!birthDateYmd || !/^\d{4}-\d{2}-\d{2}$/.test(birthDateYmd) || !/^\d{4}-\d{2}-\d{2}$/.test(targetDateYmd)) {
+    return '日常记录';
+  }
+  const birth = parseLocalYmd(birthDateYmd);
+  const target = parseLocalYmd(targetDateYmd);
+  birth.setHours(0, 0, 0, 0);
+  target.setHours(0, 0, 0, 0);
+  const diffDays = Math.round((target.getTime() - birth.getTime()) / 86400000);
+  if (diffDays < 0) {
+    return '孕期纪念';
+  }
+  if (diffDays === 0) {
+    return '出生当天';
+  }
+  return `第 ${diffDays} 天`;
+}
+
+export function formatEntryDateTime(date: string, time?: string): string {
+  return time ? `${date} ${time}` : date;
+}
+
+export function compareTimelineEntriesDesc(
+  a: { date: string; time?: string; id: string },
+  b: { date: string; time?: string; id: string }
+): number {
+  const dc = b.date.localeCompare(a.date);
+  if (dc !== 0) return dc;
+  const tc = (b.time || '').localeCompare(a.time || '');
+  if (tc !== 0) return tc;
+  return b.id.localeCompare(a.id);
+}
+
+export function formatHHMMFromMs(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function addMinutesToDateTime(
+  startDateYmd: string,
+  startHHMM: string,
+  addMins: number
+): { date: string; time: string } {
+  const base = parseLocalYmd(startDateYmd);
+  const [h, m] = startHHMM.split(':').map(Number);
+  base.setHours(h || 0, m || 0, 0, 0);
+  const end = new Date(base.getTime() + Math.max(1, Math.round(addMins)) * 60000);
+  return {
+    date: formatLocalYmd(end),
+    time: formatHHMMFromMs(end.getTime()),
+  };
+}
+
+export function computeSessionSpan(
+  startDateYmd: string,
+  startHHMM: string,
+  endHHMM: string
+): { minutes: number; endDate: string } {
+  const [sh, sm] = startHHMM.split(':').map(Number);
+  const [eh, em] = endHHMM.split(':').map(Number);
+  const startMins = (sh || 0) * 60 + (sm || 0);
+  const endMins = (eh || 0) * 60 + (em || 0);
+  const crossedMidnight = endMins < startMins;
+  const minutes = Math.max(1, crossedMidnight ? 1440 - startMins + endMins : endMins - startMins);
+  const endDateObj = parseLocalYmd(startDateYmd);
+  if (crossedMidnight) {
+    endDateObj.setDate(endDateObj.getDate() + 1);
+  }
+  return {
+    minutes,
+    endDate: formatLocalYmd(endDateObj),
+  };
+}
+

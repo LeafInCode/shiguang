@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
-import { CareLogItem, CareLogType, TODAY_STR } from '../data/sandboxSeed';
+import { CareLogItem, CareLogType } from '../data/sandboxSeed';
+import { getTodayLocalStr } from '../utils/dateLocal';
 import { CARE_VISUALS } from './CareTimeline';
 
 interface DateStripCalendarProps {
   selectedDate: string; // YYYY-MM-DD
+  todayStr?: string; // YYYY-MM-DD
   logs: CareLogItem[];
   onSelectDate: (date: string) => void;
 }
@@ -24,9 +26,11 @@ function parseYmd(str: string): Date {
 
 export function DateStripCalendar({
   selectedDate,
+  todayStr,
   logs,
   onSelectDate,
 }: DateStripCalendarProps) {
+  const effectiveToday = todayStr || getTodayLocalStr();
   const [monthOpen, setMonthOpen] = useState(false);
   const [monthCursor, setMonthCursor] = useState<Date>(() => parseYmd(selectedDate));
 
@@ -34,12 +38,12 @@ export function DateStripCalendar({
   const dotsByDate = useMemo(() => {
     const map = new Map<string, Set<CareLogType>>();
     logs.forEach((l) => {
-      const key = l.date || TODAY_STR;
+      const key = l.date || effectiveToday;
       if (!map.has(key)) map.set(key, new Set());
       map.get(key)!.add(l.type);
     });
     return map;
-  }, [logs]);
+  }, [logs, effectiveToday]);
 
   // 7-day strip ending on or centered around selectedDate
   const weekDays = useMemo(() => {
@@ -68,7 +72,7 @@ export function DateStripCalendar({
 
   const selDateObj = parseYmd(selectedDate);
   const selLabel =
-    selectedDate === TODAY_STR
+    selectedDate === effectiveToday
       ? `今天 · ${selDateObj.getMonth() + 1}月${selDateObj.getDate()}日`
       : `${selDateObj.getFullYear()}年${selDateObj.getMonth() + 1}月${selDateObj.getDate()}日`;
 
@@ -103,10 +107,10 @@ export function DateStripCalendar({
           >
             <ChevronRight className="w-4 h-4" />
           </button>
-          {selectedDate !== TODAY_STR && (
+          {selectedDate !== effectiveToday && (
             <button
               type="button"
-              onClick={() => onSelectDate(TODAY_STR)}
+              onClick={() => onSelectDate(effectiveToday)}
               className="ml-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium cursor-pointer"
             >
               回到今天
@@ -132,7 +136,7 @@ export function DateStripCalendar({
         {weekDays.map((d) => {
           const ymd = toYmd(d);
           const isSelected = ymd === selectedDate;
-          const isToday = ymd === TODAY_STR;
+          const isToday = ymd === effectiveToday;
           const dots = dotsByDate.get(ymd);
           return (
             <button
@@ -212,7 +216,7 @@ export function DateStripCalendar({
               if (!cell) return <div key={`empty-${idx}`} />;
               const ymd = toYmd(cell);
               const active = ymd === selectedDate;
-              const isToday = ymd === TODAY_STR;
+              const isToday = ymd === effectiveToday;
               const dots = dotsByDate.get(ymd);
               return (
                 <button

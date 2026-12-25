@@ -295,10 +295,19 @@ export function CareTimeline({
                       <div className="flex flex-wrap items-baseline gap-2.5">
                         <span className="md:hidden font-mono text-xs text-[var(--ink-muted)] tabular-nums">
                           {log.timestamp}
+                          {log.endTimestamp
+                            ? `–${log.endDate && log.endDate !== log.date ? '次日 ' : ''}${log.endTimestamp}`
+                            : ''}
                         </span>
                         <span className="text-[15px] font-medium text-[var(--ink)] group-hover:underline underline-offset-4 decoration-[var(--border-strong)]">
                           {log.summary}
                         </span>
+                        {log.endTimestamp && (
+                          <span className="hidden md:inline font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
+                            {log.timestamp}–{log.endDate && log.endDate !== log.date ? '次日 ' : ''}
+                            {log.endTimestamp}
+                          </span>
+                        )}
                         <span className={`text-xs font-medium ${v.textColor}`}>
                           {v.label}
                         </span>

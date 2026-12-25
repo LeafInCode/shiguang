@@ -9,6 +9,17 @@ import { createApiApp } from '../server.ts';
 import { LocalVaultDb } from '../server/db.ts';
 import { calculateAgeInfo, DEFAULT_BABY_PROFILE } from '../src/data/domainTypes.ts';
 import { estimateZScoreAndPercentile, WHO_STANDARDS } from '../src/data/whoGrowthData.ts';
+import {
+  addMinutesToDateTime,
+  compareTimelineEntriesDesc,
+  computeBabyAgeTag,
+  computeSessionSpan,
+  formatLocalYmd,
+} from '../src/utils/dateLocal.ts';
+import {
+  parseJpegExifTimestamp,
+  parseMp4CreationTimestamp,
+} from '../src/utils/mediaMetadata.ts';
 
 function localDateDaysAgo(days: number): string {
   const d = new Date(Date.now() - days * 86400000);
@@ -73,6 +84,108 @@ describe('Core Growth & Premature Correction Calculations', () => {
     const high = estimateZScoreAndPercentile(points, 3, 7.9);
     assert.ok(low.zScore < 0 && low.percentile >= 1 && low.percentile < 15);
     assert.ok(high.zScore > 0 && high.percentile <= 99 && high.percentile > 85);
+  });
+});
+
+function makeJpegWithExifDateTime(dateAscii: string, littleEndian: boolean): ArrayBuffer {
+  // Construct minimal JPEG SOI + APP1 Exif + TIFF + IFD0 (ExifIFDPointer) + ExifIFD (DateTimeOriginal)
+  const buf = Buffer.alloc(128, 0);
+  buf.writeUInt16BE(0xffd8, 0); // SOI
+  buf.writeUInt16BE(0xffe1, 2); // APP1
+  buf.writeUInt16BE(110, 4); // APP1 length
+  buf.write('Exif\0\0', 6, 'ascii');
+  const tiff = 12;
+  buf.write(littleEndian ? 'II' : 'MM', tiff, 'ascii');
+  const write16 = (off: number, val: number) =>
+    littleEndian ? buf.writeUInt16LE(val, off) : buf.writeUInt16BE(val, off);
+  const write32 = (off: number, val: number) =>
+    littleEndian ? buf.writeUInt32LE(val, off) : buf.writeUInt32BE(val, off);
+
+  write16(tiff + 2, 42);
+  write32(tiff + 4, 8); // IFD0 offset = 8 (abs tiff + 8 = 20)
+
+  const ifd0 = tiff + 8;
+  write16(ifd0, 1); // 1 entry
+  write16(ifd0 + 2, 0x8769); // ExifIFDPointer
+  write16(ifd0 + 4, 4); // LONG
+  write32(ifd0 + 6, 1);
+  write32(ifd0 + 10, 26); // ExifIFD offset = 26 (abs tiff + 26 = 38)
+  write32(ifd0 + 14, 0);
+
+  const exifIfd = tiff + 26;
+  write16(exifIfd, 1); // 1 entry
+  write16(exifIfd + 2, 0x9003); // DateTimeOriginal
+  write16(exifIfd + 4, 2); // ASCII
+  write32(exifIfd + 6, 20); // "YYYY:MM:DD HH:MM:SS\0"
+  write32(exifIfd + 10, 44); // string offset = 44 (abs tiff + 44 = 56)
+  write32(exifIfd + 14, 0);
+
+  buf.write(`${dateAscii}\0`, tiff + 44, 'ascii');
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+describe('Media Capture Timestamp Extraction & Timeline Ordering', () => {
+  it('parses JPEG EXIF DateTimeOriginal in both big-endian and little-endian TIFF', () => {
+    const mm = parseJpegExifTimestamp(makeJpegWithExifDateTime('2026:10:15 09:42:18', false));
+    assert.deepEqual(mm, { date: '2026-10-15', time: '09:42' });
+
+    const ii = parseJpegExifTimestamp(makeJpegWithExifDateTime('2026:11:03 18:05:00', true));
+    assert.deepEqual(ii, { date: '2026-11-03', time: '18:05' });
+  });
+
+  it('parses MP4 moov -> mvhd creation_time across mdat hops', async () => {
+    const targetUtc = new Date('2026-10-20T06:15:00Z');
+    const mp4EpochSec = Math.floor(targetUtc.getTime() / 1000) + 2082844800;
+
+    // ftyp (24) + free/mdat (32) + moov (40 containing mvhd 32)
+    const buf = Buffer.alloc(96, 0);
+    buf.writeUInt32BE(24, 0);
+    buf.write('ftypisom', 4, 'ascii');
+    buf.writeUInt32BE(32, 24);
+    buf.write('mdat', 28, 'ascii');
+    buf.writeUInt32BE(40, 56);
+    buf.write('moov', 60, 'ascii');
+    buf.writeUInt32BE(32, 64);
+    buf.write('mvhd', 68, 'ascii');
+    buf.writeUInt8(0, 72); // version 0
+    buf.writeUInt32BE(mp4EpochSec, 76); // creation_time
+
+    const parsed = await parseMp4CreationTimestamp(new Blob([buf], { type: 'video/mp4' }));
+    assert.ok(parsed);
+    assert.equal(parsed.date, formatLocalYmd(targetUtc));
+    const expectedHH = String(targetUtc.getHours()).padStart(2, '0');
+    const expectedMM = String(targetUtc.getMinutes()).padStart(2, '0');
+    assert.equal(parsed.time, `${expectedHH}:${expectedMM}`);
+  });
+
+  it('computes dynamic baby age tags and sorts same-day timeline entries by time descending', () => {
+    assert.equal(computeBabyAgeTag('2026-09-04', '2026-09-01'), '孕期纪念');
+    assert.equal(computeBabyAgeTag('2026-09-04', '2026-09-04'), '出生当天');
+    assert.equal(computeBabyAgeTag('2026-09-04', '2026-10-04'), '第 30 天');
+
+    const sorted = [
+      { id: 'tl-1', date: '2026-10-04', time: '08:15' },
+      { id: 'tl-2', date: '2026-10-04', time: '19:40' },
+      { id: 'tl-3', date: '2026-10-05', time: '07:00' },
+    ].sort(compareTimelineEntriesDesc);
+    assert.deepEqual(
+      sorted.map((x) => x.id),
+      ['tl-3', 'tl-2', 'tl-1']
+    );
+  });
+
+  it('computes same-day and cross-midnight session start/end times accurately', () => {
+    const sameDay = computeSessionSpan('2026-10-15', '14:10', '15:35');
+    assert.deepEqual(sameDay, { minutes: 85, endDate: '2026-10-15' });
+
+    const overnight = computeSessionSpan('2026-10-15', '23:20', '01:05');
+    assert.deepEqual(overnight, { minutes: 105, endDate: '2026-10-16' });
+
+    const shiftedSameDay = addMinutesToDateTime('2026-10-15', '14:10', 85);
+    assert.deepEqual(shiftedSameDay, { date: '2026-10-15', time: '15:35' });
+
+    const shiftedOvernight = addMinutesToDateTime('2026-10-15', '23:20', 105);
+    assert.deepEqual(shiftedOvernight, { date: '2026-10-16', time: '01:05' });
   });
 });
 
@@ -461,6 +574,25 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     });
     assert.equal(b1PutCare.status, 200);
 
+    const b1PutTimer = await fetch(`${baseUrl}/api/state/activeTimer`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({
+        value: {
+          mode: 'sleep',
+          startedAt: 1791000000000,
+          updatedAt: 1791000000000,
+          date: '2026-10-03',
+        },
+      }),
+    });
+    assert.equal(b1PutTimer.status, 200);
+
     // Browser 2 unlocks separately with the SAME admin passcode & fetches state
     const b2Login = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
@@ -482,9 +614,34 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     };
     const syncedProfile = b2State.collections.profile?.value as { nickname?: string } | undefined;
     const syncedCare = b2State.collections.careLogs?.value as Array<{ id: string }> | undefined;
+    const syncedTimer = b2State.collections.activeTimer?.value as { mode?: string; startedAt?: number } | null | undefined;
     assert.equal(syncedProfile?.nickname, '小团子');
     assert.equal(syncedCare?.[0]?.id, 'care-sync-check-1');
-    assert.ok(b2State.stats.collectionCount >= 3);
+    assert.equal(syncedTimer?.mode, 'sleep');
+    assert.equal(syncedTimer?.startedAt, 1791000000000);
+    assert.ok(b2State.stats.collectionCount >= 4);
+
+    // Browser 1 clears activeTimer to null (sleep ended) & Browser 2 sees null
+    const b1ClearTimer = await fetch(`${baseUrl}/api/state/activeTimer`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({ value: null }),
+    });
+    assert.equal(b1ClearTimer.status, 200);
+
+    const b2StateAfterClearRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: b2Cookie },
+    });
+    assert.equal(b2StateAfterClearRes.status, 200);
+    const b2StateAfterClear = (await b2StateAfterClearRes.json()) as {
+      collections: Record<string, { value: unknown; version: number }>;
+    };
+    assert.equal(b2StateAfterClear.collections.activeTimer?.value, null);
 
     // 6. Verify 5 bad logins trigger HTTP 429
     let got429 = false;

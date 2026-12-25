@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, Heart, ShieldCheck, Trash2, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Heart, PencilLine, ShieldCheck, Trash2, X } from 'lucide-react';
 import { TimelineEntry } from '../data/sandboxSeed';
+import { formatEntryDateTime } from '../utils/dateLocal';
 import { isServerMediaRef, resolveMediaDownloadUrl } from '../utils/lanSync';
 import { isIdbMediaRef, loadMediaDataUrl } from '../utils/mediaStore';
 import { SafeImage } from './SafeImage';
@@ -8,20 +9,24 @@ import { SafeImage } from './SafeImage';
 interface PhotoLightboxProps {
   entries: TimelineEntry[];
   index: number;
+  canEdit?: boolean;
   canDelete?: boolean;
   onChangeIndex: (next: number) => void;
   onClose: () => void;
   onToggleHeart?: (id: string) => void;
+  onEdit?: (entry: TimelineEntry) => void;
   onDelete?: (id: string) => void;
 }
 
 export function PhotoLightbox({
   entries,
   index,
+  canEdit,
   canDelete,
   onChangeIndex,
   onClose,
   onToggleHeart,
+  onEdit,
   onDelete,
 }: PhotoLightboxProps) {
   const touchStartX = useRef<number | null>(null);
@@ -107,9 +112,20 @@ export function PhotoLightbox({
       {/* Top translucent chrome */}
       <div className="flex items-center justify-between px-4 sm:px-6 h-14 shrink-0 bg-gradient-to-b from-black/65 to-transparent">
         <div className="text-xs text-white/80 tabular-nums font-mono">
-          {index + 1} / {entries.length} · {current.date}
+          {index + 1} / {entries.length} · {formatEntryDateTime(current.date, current.time)}
         </div>
         <div className="flex items-center gap-2">
+          {canEdit && onEdit && (
+            <button
+              type="button"
+              onClick={() => onEdit(current)}
+              aria-label="编辑信息"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/12 hover:bg-white/22 text-xs text-white cursor-pointer transition-colors"
+            >
+              <PencilLine className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">编辑</span>
+            </button>
+          )}
           {current.imageUrl && (
             <button
               type="button"
@@ -186,7 +202,7 @@ export function PhotoLightbox({
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0 space-y-1">
               <p className="text-[11px] text-white/65 tracking-wider tabular-nums">
-                {current.ageTag} · {current.date}
+                {current.ageTag} · {formatEntryDateTime(current.date, current.time)}
                 {current.exifStripped && (
                   <span className="inline-flex items-center gap-1 ml-2 text-[#8fd0bf]">
                     <ShieldCheck className="w-3 h-3" />

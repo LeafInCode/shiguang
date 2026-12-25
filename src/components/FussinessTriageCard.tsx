@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Check, X } from 'lucide-react';
 import { DevelopmentStage } from '../data/developmentStages';
-import { CareLogItem, TODAY_STR } from '../data/sandboxSeed';
+import { CareLogItem } from '../data/sandboxSeed';
+import { getMinutesSinceEvent, getTodayLocalStr } from '../utils/dateLocal';
 
 interface FussinessTriageCardProps {
   logs: CareLogItem[];
+  todayStr?: string;
   activeStages: DevelopmentStage[];
   onClose: () => void;
 }
@@ -18,47 +20,88 @@ interface CheckStep {
   sortWeight: number;
 }
 
-function parseMinutes(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  return (h || 0) * 60 + (m || 0);
+function getSleepWakeStamp(
+  log: CareLogItem,
+  fallbackDate: string
+): { date: string; time: string } {
+  if (log.endTimestamp) {
+    return {
+      date: log.endDate || log.date || fallbackDate,
+      time: log.endTimestamp,
+    };
+  }
+  if (typeof log.valueNum === 'number' && log.valueNum > 0) {
+    const [y, mo, d] = (log.date || fallbackDate).split('-').map(Number);
+    const [h, m] = log.timestamp.split(':').map(Number);
+    const end = new Date(y, (mo || 1) - 1, d || 1, h || 0, m || 0, 0).getTime() + log.valueNum * 60000;
+    const ed = new Date(end);
+    return {
+      date: `${ed.getFullYear()}-${String(ed.getMonth() + 1).padStart(2, '0')}-${String(ed.getDate()).padStart(2, '0')}`,
+      time: `${String(ed.getHours()).padStart(2, '0')}:${String(ed.getMinutes()).padStart(2, '0')}`,
+    };
+  }
+  return { date: log.date || fallbackDate, time: log.timestamp };
 }
 
 export function FussinessTriageCard({
   logs,
+  todayStr,
   activeStages,
   onClose,
 }: FussinessTriageCardProps) {
   const [checked, setChecked] = useState<string[]>([]);
+  const effectiveToday = todayStr || getTodayLocalStr();
 
   const steps = useMemo<CheckStep[]>(() => {
-    const todayLogs = logs.filter((l) => (l.date || TODAY_STR) === TODAY_STR);
-    const nowMins = Math.max(
-      new Date().getHours() * 60 + new Date().getMinutes(),
-      ...todayLogs.map((l) => parseMinutes(l.timestamp))
-    );
+    const nowMs = Date.now();
+    const todayLogs = logs.filter((l) => (l.date || effectiveToday) === effectiveToday);
 
-    const lastFeed = [...todayLogs]
+    const sortDesc = (a: CareLogItem, b: CareLogItem) => {
+      const dc = (b.date || effectiveToday).localeCompare(a.date || effectiveToday);
+      return dc !== 0 ? dc : b.timestamp.localeCompare(a.timestamp);
+    };
+
+    const lastFeed = [...logs]
       .filter((l) => l.type === 'breast' || l.type === 'formula')
-      .sort((a, b) => parseMinutes(b.timestamp) - parseMinutes(a.timestamp))[0];
-    const lastDiaper = [...todayLogs]
+      .sort(sortDesc)[0];
+    const lastDiaper = [...logs]
       .filter((l) => l.type === 'diaper')
-      .sort((a, b) => parseMinutes(b.timestamp) - parseMinutes(a.timestamp))[0];
-    const lastSleep = [...todayLogs]
-      .filter((l) => l.type === 'sleep')
-      .sort((a, b) => parseMinutes(b.timestamp) - parseMinutes(a.timestamp))[0];
+      .sort(sortDesc)[0];
 
-    const feedGap = lastFeed ? nowMins - parseMinutes(lastFeed.timestamp) : 240;
-    const diaperGap = lastDiaper ? nowMins - parseMinutes(lastDiaper.timestamp) : 240;
-    const sleepGap = lastSleep ? nowMins - parseMinutes(lastSleep.timestamp) : 180;
+    const sleepCandidates = logs
+      .filter((l) => l.type === 'sleep')
+      .map((l) => {
+        const wake = getSleepWakeStamp(l, effectiveToday);
+        const gap = getMinutesSinceEvent(wake.date, wake.time, nowMs);
+        return { log: l, wake, gap };
+      })
+      .filter((x) => x.gap >= 0 && x.gap <= 18 * 60)
+      .sort((a, b) => a.gap - b.gap);
+    const latestSleep = sleepCandidates[0];
+
+    const rawFeedGap = lastFeed
+      ? getMinutesSinceEvent(lastFeed.date || effectiveToday, lastFeed.timestamp, nowMs)
+      : -1;
+    const feedGap = rawFeedGap >= 0 && rawFeedGap <= 24 * 60 ? rawFeedGap : 240;
+
+    const rawDiaperGap = lastDiaper
+      ? getMinutesSinceEvent(lastDiaper.date || effectiveToday, lastDiaper.timestamp, nowMs)
+      : -1;
+    const diaperGap = rawDiaperGap >= 0 && rawDiaperGap <= 24 * 60 ? rawDiaperGap : 240;
+
+    const sleepGap = latestSleep ? latestSleep.gap : 180;
+    const hasTodayFeed = todayLogs.some((l) => l.type === 'breast' || l.type === 'formula');
+    const hasTodayDiaper = todayLogs.some((l) => l.type === 'diaper');
 
     const list: CheckStep[] = [
       {
         id: 'feed',
         priority: feedGap >= 150 ? '高优先' : '常规排查',
         title: '是否饿了（寻乳反射）',
-        evidence: lastFeed
-          ? `距上一顿（${lastFeed.timestamp}）约 ${Math.floor(feedGap / 60)}h${feedGap % 60}m`
-          : '今天尚未记录喂奶',
+        evidence:
+          lastFeed && rawFeedGap >= 0 && rawFeedGap <= 24 * 60
+            ? `距上一顿（${hasTodayFeed ? lastFeed.timestamp : `${lastFeed.date.slice(5)} ${lastFeed.timestamp}`}）约 ${Math.floor(feedGap / 60)}h${feedGap % 60}m`
+            : '今天尚未记录喂奶',
         action: '轻触嘴角看是否转头找奶；避免一哭就喂，排除刚吃饱 1 小时内的假性讨奶。',
         sortWeight: feedGap >= 150 ? 1 : 4,
       },
@@ -66,9 +109,10 @@ export function FussinessTriageCard({
         id: 'diaper',
         priority: diaperGap >= 150 ? '高优先' : '常规排查',
         title: '尿片是否潮湿或闷热',
-        evidence: lastDiaper
-          ? `距上次更换（${lastDiaper.timestamp}）约 ${Math.floor(diaperGap / 60)}h${diaperGap % 60}m`
-          : '今天尚未记录换尿片',
+        evidence:
+          lastDiaper && rawDiaperGap >= 0 && rawDiaperGap <= 24 * 60
+            ? `距上次更换（${hasTodayDiaper ? lastDiaper.timestamp : `${lastDiaper.date.slice(5)} ${lastDiaper.timestamp}`}）约 ${Math.floor(diaperGap / 60)}h${diaperGap % 60}m`
+            : '今天尚未记录换尿片',
         action: '直接摸尿片前沿湿度与后颈体温：后颈温热无汗代表穿衣合适，发烫出汗先减一层。',
         sortWeight: diaperGap >= 150 ? 2 : 5,
       },
@@ -76,9 +120,9 @@ export function FussinessTriageCard({
         id: 'sleep',
         priority: sleepGap >= 110 ? '高优先' : '常规排查',
         title: '是否过度疲劳闹觉',
-        evidence: lastSleep
-          ? `距上次记录睡眠（${lastSleep.timestamp}）约 ${Math.floor(sleepGap / 60)}h${sleepGap % 60}m`
-          : '今天尚未记录睡眠',
+        evidence: latestSleep
+          ? `距上次醒来（${latestSleep.wake.date === effectiveToday ? latestSleep.wake.time : `${latestSleep.wake.date.slice(5)} ${latestSleep.wake.time}`}）约 ${Math.floor(sleepGap / 60)}h${sleepGap % 60}m`
+          : '近期尚未记录睡眠',
         action: '揉眼睛、打哈欠、发呆时立刻拉暗窗帘，竖抱轻拍或轻放白噪音助眠。',
         sortWeight: sleepGap >= 110 ? 3 : 6,
       },
@@ -118,7 +162,7 @@ export function FussinessTriageCard({
     });
 
     return list.sort((a, b) => a.sortWeight - b.sortWeight);
-  }, [logs, activeStages]);
+  }, [logs, activeStages, effectiveToday]);
 
   function toggle(id: string) {
     setChecked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));

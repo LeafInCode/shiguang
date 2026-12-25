@@ -28,6 +28,7 @@ import { getActiveStages } from '../data/developmentStages';
 import { estimateWakeStatus } from '../data/wakeWindows';
 import { SolidFoodItem } from '../data/solidsData';
 import {
+  ActiveTimerState,
   BreastSide,
   CAREGIVER_OPTIONS,
   CareLogItem,
@@ -43,11 +44,17 @@ import {
   StoolColor,
   StoolTexture,
   SupplementItem,
-  TODAY_STR,
   TimelineEntry,
   VaccineItem,
 } from '../data/sandboxSeed';
-import { formatElapsedZh, getMinutesSinceEvent, getTodayLocalStr, nowHHMM } from '../utils/dateLocal';
+import {
+  formatElapsedZh,
+  formatHHMMFromMs,
+  formatLocalYmd,
+  getMinutesSinceEvent,
+  getTodayLocalStr,
+  nowHHMM,
+} from '../utils/dateLocal';
 import { loadLocalState, saveLocalState } from '../utils/storage';
 import { CARE_VISUALS, CareTimeline } from './CareTimeline';
 import { CareTrendsView } from './CareTrendsView';
@@ -76,6 +83,9 @@ const DEFAULT_CARD_ORDER: PrimaryCardType[] = ['breast', 'formula', 'diaper', 's
 interface ParentSanctuaryProps {
   profile: BabyProfile;
   todayStr?: string;
+  activeTimer?: ActiveTimerState | null;
+  onChangeActiveTimer?: (next: ActiveTimerState | null) => void;
+  remoteSyncNotice?: { seq: number; message: string } | null;
   isDemoProfile?: boolean;
   onStartFreshFromHome?: () => void;
   onDismissDemoHint?: () => void;
@@ -93,6 +103,7 @@ interface ParentSanctuaryProps {
   onAddHealthLog: (h: HealthLogItem) => void;
   onDeleteHealthLog: (id: string) => void;
   onAddTimeline: (e: TimelineEntry) => void;
+  onUpdateTimeline?: (e: TimelineEntry) => void;
   onToggleHeart?: (id: string) => void;
   onDeleteTimeline: (id: string) => void;
   onRestoreTimelineById?: (id: string) => void;
@@ -118,6 +129,7 @@ function currentHHMM() {
 
 export function ParentSanctuary(props: ParentSanctuaryProps) {
   const activeToday = props.todayStr || getTodayLocalStr();
+  const prevTodayRef = useRef<string>(activeToday);
   const [activeTab, setActiveTab] = useState<ParentTab>('care');
   const [selectedDate, setSelectedDate] = useState<string>(activeToday);
   const [quickPanel, setQuickPanel] = useState<'none' | 'formula' | 'diaper' | 'spitup'>('none');
@@ -130,11 +142,24 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
   const [caregiver, setCaregiver] = useState<string>(() =>
     loadLocalState<string>(CAREGIVER_KEY, '妈妈')
   );
-  const [activeTimer, setActiveTimer] = useState<{
-    mode: 'breast' | 'sleep';
-    startedAt: number;
-    breastSide?: BreastSide;
-  } | null>(() => loadLocalState(ACTIVE_TIMER_KEY, null));
+  const [localTimer, setLocalTimer] = useState<ActiveTimerState | null>(() =>
+    loadLocalState(ACTIVE_TIMER_KEY, null)
+  );
+  const activeTimer = props.onChangeActiveTimer ? (props.activeTimer ?? null) : localTimer;
+  const setActiveTimer = (
+    updater:
+      | ActiveTimerState
+      | null
+      | ((prev: ActiveTimerState | null) => ActiveTimerState | null)
+  ) => {
+    if (props.onChangeActiveTimer) {
+      const next = typeof updater === 'function' ? updater(activeTimer) : updater;
+      props.onChangeActiveTimer(next);
+    } else {
+      setLocalTimer(updater);
+    }
+  };
+  const [pendingSwitchMode, setPendingSwitchMode] = useState<'breast' | 'sleep' | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<{
@@ -178,8 +203,26 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
   }, [cardOrder]);
 
   useEffect(() => {
-    saveLocalState(ACTIVE_TIMER_KEY, activeTimer);
-  }, [activeTimer]);
+    if (!props.onChangeActiveTimer) {
+      saveLocalState(ACTIVE_TIMER_KEY, localTimer);
+    }
+  }, [localTimer, props.onChangeActiveTimer]);
+
+  // Roll selectedDate forward automatically at midnight if user was viewing today
+  useEffect(() => {
+    if (prevTodayRef.current !== activeToday) {
+      const prevToday = prevTodayRef.current;
+      prevTodayRef.current = activeToday;
+      setSelectedDate((prev) => (prev === prevToday ? activeToday : prev));
+    }
+  }, [activeToday]);
+
+  useEffect(() => {
+    if (props.remoteSyncNotice?.seq) {
+      flashToast(props.remoteSyncNotice.message);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.remoteSyncNotice?.seq]);
 
   useEffect(() => {
     saveLocalState(CAREGIVER_KEY, caregiver);
@@ -193,6 +236,7 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
   useEffect(() => {
     if (!activeTimer) {
       setElapsedSec(0);
+      setPendingSwitchMode(null);
       return;
     }
     const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - activeTimer.startedAt) / 1000)));
@@ -349,35 +393,77 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
     });
   }
 
+  function createTimerState(mode: 'breast' | 'sleep'): ActiveTimerState {
+    const now = Date.now();
+    return {
+      id: `tm-${now}`,
+      mode,
+      startedAt: now,
+      breastSide: mode === 'breast' ? lastBreastMemory.suggest : undefined,
+      caregiver,
+    };
+  }
+
+  function finishTimerAndSave(timer: ActiveTimerState, nextTimer?: ActiveTimerState | null) {
+    const endedAt = Date.now();
+    const minutes = Math.max(1, Math.round((endedAt - timer.startedAt) / 60000));
+    const startDate = formatLocalYmd(new Date(timer.startedAt));
+    const startHHMM = formatHHMMFromMs(timer.startedAt);
+    const endDate = formatLocalYmd(new Date(endedAt));
+    const endHHMM = formatHHMMFromMs(endedAt);
+    const crossedMidnight = endDate !== startDate;
+    const side = timer.breastSide ?? lastBreastMemory.suggest;
+    const sideLabel = side === 'left' ? '左侧' : side === 'right' ? '右侧' : '双侧';
+    const label =
+      timer.mode === 'sleep'
+        ? `睡眠 ${minutes >= 60 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : `${minutes} 分钟`}`
+        : `亲喂 · ${sideLabel} ${minutes} 分钟`;
+    const logId = `care-${endedAt}`;
+    const detail = crossedMidnight
+      ? `跨夜 ${startHHMM}–次日 ${endHHMM}`
+      : `起止 ${startHHMM}–${endHHMM} · 快捷计时`;
+
+    props.onAddCareLog({
+      id: logId,
+      date: startDate,
+      type: timer.mode,
+      timestamp: startHHMM,
+      endDate: crossedMidnight ? endDate : undefined,
+      endTimestamp: endHHMM,
+      summary: label,
+      detail,
+      valueNum: minutes,
+      breastSide: timer.mode === 'breast' ? side : undefined,
+      caregiver: timer.caregiver || caregiver,
+    });
+    setActiveTimer(nextTimer ?? null);
+    setPendingSwitchMode(null);
+    flashToast(
+      `已记录 · ${label}（${startHHMM}–${endHHMM}）`,
+      nextTimer
+        ? undefined
+        : {
+            label: '撤销并恢复计时',
+            onUndo: () => {
+              props.onDeleteCareLog(logId);
+              setActiveTimer(timer);
+              flashToast('已恢复计时');
+            },
+          }
+    );
+  }
+
   function toggleTimer(mode: 'breast' | 'sleep') {
     if (activeTimer && activeTimer.mode === mode) {
-      const minutes = Math.max(1, Math.round(elapsedSec / 60));
-      const side = activeTimer.breastSide ?? lastBreastMemory.suggest;
-      const sideLabel = side === 'left' ? '左侧' : side === 'right' ? '右侧' : '双侧';
-      const label =
-        mode === 'sleep'
-          ? `睡眠 ${minutes >= 60 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : `${minutes} 分钟`}`
-          : `亲喂 · ${sideLabel} ${minutes} 分钟`;
-      props.onAddCareLog({
-        id: `care-${Date.now()}`,
-        date: selectedDate,
-        type: mode,
-        timestamp: currentHHMM(),
-        summary: label,
-        detail: '快捷计时',
-        valueNum: minutes,
-        breastSide: mode === 'breast' ? side : undefined,
-        caregiver,
-      });
-      setActiveTimer(null);
-      flashToast(`已记录 · ${label}`);
+      finishTimerAndSave(activeTimer);
       return;
     }
-    setActiveTimer({
-      mode,
-      startedAt: Date.now(),
-      breastSide: mode === 'breast' ? lastBreastMemory.suggest : undefined,
-    });
+    if (activeTimer && activeTimer.mode !== mode) {
+      setPendingSwitchMode(mode);
+      return;
+    }
+    setActiveTimer(createTimerState(mode));
+    setPendingSwitchMode(null);
   }
 
   function logFormula(ml: number) {
@@ -891,6 +977,7 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
         {triageOpen && (
           <FussinessTriageCard
             logs={props.careLogs}
+            todayStr={activeToday}
             activeStages={activeStages}
             onClose={() => setTriageOpen(false)}
           />
@@ -964,6 +1051,21 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
             </p>
           )}
 
+          {selectedDate !== activeToday && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-[var(--accent-soft)]/70 border border-[var(--accent)]/25 text-xs">
+              <span className="text-[var(--ink-secondary)]">
+                当前日历停留在 <strong className="font-mono text-[var(--ink)]">{selectedDate}</strong>（快捷奶量/尿片将记入该日期；实时计时器按实际开始日期保存）
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedDate(activeToday)}
+                className="font-medium text-[var(--accent)] underline underline-offset-4 cursor-pointer shrink-0"
+              >
+                切回今天
+              </button>
+            </div>
+          )}
+
           {/* Slim daily supplement checklist bar (AD / D3 / custom) */}
           <SupplementChecklistBar
             selectedDate={selectedDate}
@@ -974,11 +1076,57 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
           />
         </div>
 
-        {/* Active breastfeeding side switcher when timer is running */}
+        {/* Accidental timer switch guard */}
+        {activeTimer && pendingSwitchMode && pendingSwitchMode !== activeTimer.mode && (
+          <div
+            role="alertdialog"
+            aria-label="切换计时提醒"
+            className="rounded-xl border border-[var(--warn)]/40 bg-[var(--warn-soft)] px-4 py-3 text-xs space-y-2.5"
+          >
+            <p className="text-[var(--ink)] font-medium">
+              当前正在进行「{activeTimer.mode === 'sleep' ? '睡眠' : '亲喂'}计时」（开始于{' '}
+              <span className="font-mono">{formatHHMMFromMs(activeTimer.startedAt)}</span>，已计时{' '}
+              <span className="font-mono">{formatTimer(elapsedSec)}</span>），是否先保存再开始「
+              {pendingSwitchMode === 'sleep' ? '睡眠' : '亲喂'}」？
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => finishTimerAndSave(activeTimer, createTimerState(pendingSwitchMode))}
+                className="px-3.5 py-1.5 rounded-full bg-[var(--ink)] text-[var(--canvas)] font-medium cursor-pointer"
+              >
+                保存当前并开始{pendingSwitchMode === 'sleep' ? '睡眠' : '亲喂'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingSwitchMode(null)}
+                className="px-3.5 py-1.5 rounded-full bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)] cursor-pointer"
+              >
+                继续原计时
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTimer(createTimerState(pendingSwitchMode));
+                  setPendingSwitchMode(null);
+                  flashToast(`已放弃原计时，改为${pendingSwitchMode === 'sleep' ? '睡眠' : '亲喂'}计时`);
+                }}
+                className="px-3 py-1.5 text-[var(--danger)] hover:underline cursor-pointer"
+              >
+                放弃原计时直接切换
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active breastfeeding bar (synced across devices) */}
         {activeTimer?.mode === 'breast' && (
           <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-4 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-[var(--ink-muted)]">本次亲喂侧别</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[var(--ink-muted)] tabular-nums">
+                开始于 <strong className="font-mono text-[var(--ink)]">{formatHHMMFromMs(activeTimer.startedAt)}</strong>
+                {activeTimer.caregiver ? ` · ${activeTimer.caregiver}` : ''}
+              </span>
               {(
                 [
                   { id: 'left', label: '左侧' },
@@ -1000,13 +1148,67 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => toggleTimer('breast')}
-              className={`px-3.5 py-1 rounded-full text-white font-medium cursor-pointer ${CARE_VISUALS.breast.dotBg}`}
-            >
-              结束并保存 · {formatTimer(elapsedSec)}
-            </button>
+            <div className="flex items-center gap-2 ml-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  const discarded = activeTimer;
+                  setActiveTimer(null);
+                  flashToast('已取消本次亲喂计时', {
+                    label: '恢复',
+                    onUndo: () => setActiveTimer(discarded),
+                  });
+                }}
+                className="px-2.5 py-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] cursor-pointer"
+              >
+                放弃
+              </button>
+              <button
+                type="button"
+                onClick={() => finishTimerAndSave(activeTimer)}
+                className={`px-3.5 py-1 rounded-full text-white font-medium cursor-pointer ${CARE_VISUALS.breast.dotBg}`}
+              >
+                结束并保存 · {formatTimer(elapsedSec)}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active sleep timer bar (synced across devices, survives screen lock) */}
+        {activeTimer?.mode === 'sleep' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-4 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-[var(--ink-secondary)] tabular-nums">
+              <Moon className="w-3.5 h-3.5 text-[var(--ink)]" />
+              <span>
+                入睡开始于 <strong className="font-mono text-[var(--ink)]">{formatHHMMFromMs(activeTimer.startedAt)}</strong>
+              </span>
+              {activeTimer.caregiver && (
+                <span className="text-[var(--ink-muted)]">· {activeTimer.caregiver}开启（已云端/本机同步）</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 ml-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  const discarded = activeTimer;
+                  setActiveTimer(null);
+                  flashToast('已取消本次睡眠计时', {
+                    label: '恢复',
+                    onUndo: () => setActiveTimer(discarded),
+                  });
+                }}
+                className="px-2.5 py-1 rounded-full text-[var(--ink-muted)] hover:text-[var(--danger)] cursor-pointer"
+              >
+                放弃
+              </button>
+              <button
+                type="button"
+                onClick={() => finishTimerAndSave(activeTimer)}
+                className={`px-3.5 py-1 rounded-full text-white font-medium cursor-pointer ${CARE_VISUALS.sleep.dotBg}`}
+              >
+                醒来并保存 · {formatTimer(elapsedSec)}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1378,6 +1580,7 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
             <div className="space-y-8">
               <DateStripCalendar
                 selectedDate={selectedDate}
+                todayStr={activeToday}
                 logs={props.careLogs}
                 onSelectDate={setSelectedDate}
               />
@@ -1414,12 +1617,21 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
         <TimelineSandbox
           entries={props.timeline}
           defaultAgeDays={ageInfo.actualDays}
+          birthDate={props.profile.birthDate}
           canWrite
           canDelete
           onAddEntry={(entry) => {
             props.onAddTimeline(entry);
             flashToast(`已收藏 · ${entry.title}`);
           }}
+          onUpdateEntry={
+            props.onUpdateTimeline
+              ? (updated) => {
+                  props.onUpdateTimeline?.(updated);
+                  flashToast(`已更新 · ${updated.title}`);
+                }
+              : undefined
+          }
           onToggleHeart={props.onToggleHeart}
           onDeleteEntry={(id) => {
             const deleted = props.timeline.find((e) => e.id === id);
@@ -1643,17 +1855,25 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
       {cameraOpen && (
         <QuickPhotoCaptureSheet
           ageDays={ageInfo.actualDays}
+          birthDate={props.profile.birthDate}
           todayStr={activeToday}
           todayCount={todayPhotoCount}
           existingEntries={props.timeline}
           onSave={(entry) => {
             props.onAddTimeline(entry);
+            const isToday = entry.date === activeToday;
             flashToast(
               entry.mediaType === 'video'
-                ? '已保存今日视频到家庭相册'
+                ? isToday
+                  ? '已保存今日视频到家庭相册'
+                  : `已将 ${entry.date} 视频归入时间线`
                 : entry.exifStripped
-                  ? '已保存今日照片 · EXIF 已本地抹除'
-                  : '已将高清原图保存至家庭相册'
+                  ? isToday
+                    ? '已保存今日照片 · EXIF 已本地抹除'
+                    : `已将 ${entry.date} 照片归入时间线 · EXIF 已抹除`
+                  : isToday
+                    ? '已将高清原图保存至家庭相册'
+                    : `已将 ${entry.date} 高清原图归入时间线`
             );
           }}
           onClose={() => setCameraOpen(false)}

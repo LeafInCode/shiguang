@@ -15,7 +15,6 @@ import {
   CareLogItem,
   HealthLogItem,
   HealthLogKind,
-  TODAY_STR,
 } from '../data/sandboxSeed';
 
 import { getTodayLocalStr, nowHHMM, offsetLocalYmd } from '../utils/dateLocal';
@@ -97,7 +96,8 @@ export function HealthAndSummarySheet({
     const validDates = new Set<string>();
     for (let i = 0; i < summaryDays; i++) validDates.add(offsetLocalYmd(i));
 
-    const recentCare = careLogs.filter((c) => validDates.has(c.date || TODAY_STR));
+    const fallbackToday = getTodayLocalStr();
+    const recentCare = careLogs.filter((c) => validDates.has(c.date || fallbackToday));
     const recentHealth = sortedHealth.filter((h) => validDates.has(h.date));
 
     const formulaTotal = recentCare

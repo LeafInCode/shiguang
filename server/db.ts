@@ -16,6 +16,7 @@ export const ALLOWED_COLLECTIONS = new Set<string>([
   'trashItems',
   'auditLogs',
   'tombstones',
+  'activeTimer',
 ]);
 
 export const COLLECTION_KEYS = Array.from(ALLOWED_COLLECTIONS);

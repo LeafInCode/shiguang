@@ -2,7 +2,12 @@ import { useMemo, useState } from 'react';
 import { Heart, Maximize2, Send } from 'lucide-react';
 import { BabyProfile, calculateAgeInfo } from '../data/domainTypes';
 import { GrowthRecord, TimelineEntry } from '../data/sandboxSeed';
-import { formatMonthKey, formatMonthLabel } from '../utils/dateLocal';
+import {
+  compareTimelineEntriesDesc,
+  formatEntryDateTime,
+  formatMonthKey,
+  formatMonthLabel,
+} from '../utils/dateLocal';
 import { isVideoMediaRef, SafeImage } from './SafeImage';
 import { PhotoLightbox } from './PhotoLightbox';
 
@@ -47,7 +52,7 @@ export function ElderGalleryView({
       monthFilter === 'all'
         ? timeline
         : timeline.filter((e) => formatMonthKey(e.date) === monthFilter);
-    return [...filtered].sort((a, b) => b.date.localeCompare(a.date));
+    return [...filtered].sort(compareTimelineEntriesDesc);
   }, [timeline, monthFilter]);
 
   function submitNote(entryId: string) {
@@ -168,7 +173,7 @@ export function ElderGalleryView({
 
               <div className="max-w-2xl mx-auto text-center space-y-3.5">
                 <p className="text-sm text-[var(--ink-muted)] tabular-nums">
-                  {entry.date} · {entry.ageTag}
+                  {formatEntryDateTime(entry.date, entry.time)} · {entry.ageTag}
                 </p>
                 <h2 className="font-serif text-3xl md:text-4xl text-[var(--ink)] leading-snug">
                   {entry.title}

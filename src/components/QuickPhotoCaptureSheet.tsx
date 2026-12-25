@@ -3,13 +3,19 @@ import { AlertTriangle, Camera, Film, ImagePlus, ShieldCheck, X } from 'lucide-r
 import { TimelineEntry } from '../data/sandboxSeed';
 import { formatFileSizeLabel, stripImageExifLocally } from '../utils/crypto';
 import { computeImageDHash, dHashSimilarityPercent } from '../utils/vaultCrypto';
-import { formatMonthLabel, getTodayLocalStr } from '../utils/dateLocal';
+import { computeBabyAgeTag, formatMonthLabel, getTodayLocalStr, nowHHMM } from '../utils/dateLocal';
 import { isLanConnectedAndUnlocked } from '../utils/lanSync';
+import {
+  extractMediaCaptureDateTime,
+  getTimestampSourceLabel,
+  TimestampSource,
+} from '../utils/mediaMetadata';
 import { saveMediaDataUrl, saveMediaFile } from '../utils/mediaStore';
 import { useDialogA11y } from '../utils/useDialogA11y';
 
 interface QuickPhotoCaptureSheetProps {
   ageDays: number;
+  birthDate?: string;
   todayStr?: string;
   todayCount: number;
   existingEntries?: TimelineEntry[];
@@ -25,6 +31,7 @@ function isVideoFile(file: File): boolean {
 
 export function QuickPhotoCaptureSheet({
   ageDays,
+  birthDate,
   todayStr,
   todayCount,
   existingEntries = [],
@@ -39,7 +46,7 @@ export function QuickPhotoCaptureSheet({
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [mediaKind, setMediaKind] = useState<'image' | 'video'>('image');
-  const [keepOriginal, setKeepOriginal] = useState(false);
+  const [keepOriginal, setKeepOriginal] = useState(true);
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [scrubbedDataUrl, setScrubbedDataUrl] = useState<string>('');
   const [origKB, setOrigKB] = useState<number>(0);
@@ -48,12 +55,20 @@ export function QuickPhotoCaptureSheet({
   const [duplicateMatch, setDuplicateMatch] = useState<{ title: string; similarity: number } | null>(
     null
   );
+  const [captureDate, setCaptureDate] = useState<string>(activeToday);
+  const [captureTime, setCaptureTime] = useState<string>(() => nowHHMM());
+  const [timeSource, setTimeSource] = useState<TimestampSource>('today');
+  const titleTouchedRef = useRef(false);
   const [title, setTitle] = useState<string>(`第 ${ageDays} 天日常`);
   const [note, setNote] = useState<string>('');
   const [processing, setProcessing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [error, setError] = useState('');
+
+  const resolvedAgeTag = birthDate
+    ? computeBabyAgeTag(birthDate, captureDate)
+    : `第 ${ageDays} 天`;
 
   useEffect(() => {
     return () => {
@@ -68,6 +83,12 @@ export function QuickPhotoCaptureSheet({
     setScrubbedDataUrl('');
     setComputedHash('');
     setDuplicateMatch(null);
+    setCaptureDate(activeToday);
+    setCaptureTime(nowHHMM());
+    setTimeSource('today');
+    if (!titleTouchedRef.current) {
+      setTitle(`第 ${ageDays} 天日常`);
+    }
     setUploadProgress(0);
     setError('');
   }
@@ -141,7 +162,17 @@ export function QuickPhotoCaptureSheet({
     setError('');
     setSelectedFile(file);
 
-    if (isVideoFile(file)) {
+    const video = isVideoFile(file);
+    const meta = await extractMediaCaptureDateTime(file);
+    setCaptureDate(meta.date);
+    setCaptureTime(meta.time);
+    setTimeSource(meta.source);
+    const autoAgeTag = birthDate ? computeBabyAgeTag(birthDate, meta.date) : `第 ${ageDays} 天`;
+    if (!titleTouchedRef.current) {
+      setTitle(video ? `${autoAgeTag}小视频` : `${autoAgeTag}日常`);
+    }
+
+    if (video) {
       setMediaKind('video');
       setKeepOriginal(true);
       setScrubbedDataUrl('');
@@ -155,9 +186,6 @@ export function QuickPhotoCaptureSheet({
       const sizeKB = Math.max(1, Math.round(file.size / 1024));
       setOrigKB(sizeKB);
       setCleanKB(sizeKB);
-      if (title === `第 ${ageDays} 天日常`) {
-        setTitle(`第 ${ageDays} 天小视频`);
-      }
       return;
     }
 
@@ -187,21 +215,25 @@ export function QuickPhotoCaptureSheet({
     setUploadProgress(0);
     try {
       const id = `tl-${Date.now()}`;
+      const finalDate = captureDate || activeToday;
+      const finalTime = captureTime || nowHHMM();
+      const finalAgeTag = birthDate ? computeBabyAgeTag(birthDate, finalDate) : `第 ${ageDays} 天`;
       if (mediaKind === 'video' || keepOriginal || !scrubbedDataUrl) {
         const saved = await saveMediaFile(id, selectedFile, setUploadProgress);
         const entry: TimelineEntry = {
           id,
-          date: activeToday,
-          monthLabel: formatMonthLabel(activeToday),
-          ageTag: `第 ${ageDays} 天`,
-          title: title.trim() || (mediaKind === 'video' ? `第 ${ageDays} 天小视频` : `第 ${ageDays} 天日常`),
+          date: finalDate,
+          time: finalTime,
+          monthLabel: formatMonthLabel(finalDate),
+          ageTag: finalAgeTag,
+          title: title.trim() || (mediaKind === 'video' ? `${finalAgeTag}小视频` : `${finalAgeTag}日常`),
           note:
             note.trim() ||
             (mediaKind === 'video'
               ? '记录宝宝成长的珍贵动态瞬间，直存在家里的小米主机。'
               : '原图无损直传保留完整画质，安放于小米家庭主机。'),
           imageUrl: saved.ref,
-          imageAlt: title.trim() || `第 ${ageDays} 天宝宝记录`,
+          imageAlt: title.trim() || `${finalAgeTag}宝宝记录`,
           mediaType: saved.mediaKind,
           mediaMime: saved.mime,
           exifStripped: false,
@@ -219,13 +251,14 @@ export function QuickPhotoCaptureSheet({
       const mediaRef = await saveMediaDataUrl(id, scrubbedDataUrl);
       const entry: TimelineEntry = {
         id,
-        date: activeToday,
-        monthLabel: formatMonthLabel(activeToday),
-        ageTag: `第 ${ageDays} 天`,
-        title: title.trim() || `第 ${ageDays} 天日常`,
-        note: note.trim() || '今日随手记录，已在本地抹除拍摄位置与设备信息。',
+        date: finalDate,
+        time: finalTime,
+        monthLabel: formatMonthLabel(finalDate),
+        ageTag: finalAgeTag,
+        title: title.trim() || `${finalAgeTag}日常`,
+        note: note.trim() || '已在本地抹除拍摄位置与设备信息，并按拍摄时间归入时间线。',
         imageUrl: mediaRef,
-        imageAlt: title.trim() || `第 ${ageDays} 天宝宝照片`,
+        imageAlt: title.trim() || `${finalAgeTag}宝宝照片`,
         mediaType: 'image',
         mediaMime: 'image/jpeg',
         exifStripped: true,
@@ -321,7 +354,7 @@ export function QuickPhotoCaptureSheet({
                 <p className="inline-flex items-center gap-1.5 text-[11px] text-[var(--accent)]">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>
-                    保留原图直传（{formatFileSizeLabel(selectedFile.size)}，支持 15MB+ 亿级像素原图）
+                    原图无损直传（{formatFileSizeLabel(selectedFile.size)}，默认不压缩画质）
                   </span>
                 </p>
               ) : (
@@ -342,7 +375,7 @@ export function QuickPhotoCaptureSheet({
                     onChange={(e) => void handleToggleRawMode(e.target.checked)}
                     className="w-4 h-4 accent-[var(--accent)]"
                   />
-                  <span>保留原图直传（不压缩画质，支持 15MB+ 原图）</span>
+                  <span>保留原图直传（默认开启，不压缩画质；取消可抹除 EXIF 并压缩）</span>
                 </label>
               )}
 
@@ -407,7 +440,7 @@ export function QuickPhotoCaptureSheet({
                   onChange={(e) => setKeepOriginal(e.target.checked)}
                   className="w-4 h-4 accent-[var(--accent)]"
                 />
-                <span>上传相册照片时保留原图画质（超过 15MB 自动开启原图直传）</span>
+                <span>默认保留原图直传（不压缩画质，直接存入私人家庭主机）</span>
               </label>
             </div>
           )}
@@ -445,12 +478,55 @@ export function QuickPhotoCaptureSheet({
             className="hidden"
           />
 
+          {selectedFile && (
+            <div className="rounded-xl bg-[var(--surface)] border border-[var(--border)] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-[var(--ink-secondary)] font-medium">
+                  拍摄时间（{resolvedAgeTag}）
+                </span>
+                <span className="text-[11px] text-[var(--accent)]">
+                  {getTimestampSourceLabel(timeSource)}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={captureDate}
+                  onChange={(e) => {
+                    const nextDate = e.target.value || activeToday;
+                    setCaptureDate(nextDate);
+                    setTimeSource('manual');
+                    if (!titleTouchedRef.current) {
+                      const nextAge = birthDate ? computeBabyAgeTag(birthDate, nextDate) : `第 ${ageDays} 天`;
+                      setTitle(mediaKind === 'video' ? `${nextAge}小视频` : `${nextAge}日常`);
+                    }
+                  }}
+                  aria-label="拍摄日期"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--canvas)] border border-[var(--border)] text-base sm:text-xs text-[var(--ink)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  type="time"
+                  value={captureTime}
+                  onChange={(e) => {
+                    setCaptureTime(e.target.value || nowHHMM());
+                    setTimeSource('manual');
+                  }}
+                  aria-label="拍摄时刻"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--canvas)] border border-[var(--border)] text-base sm:text-xs text-[var(--ink)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+          )}
+
           <label className="block space-y-1.5 text-xs">
             <span className="text-[var(--ink-secondary)]">标题</span>
             <input
               type="text"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                titleTouchedRef.current = true;
+                setTitle(e.target.value);
+              }}
               className="w-full px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-base sm:text-sm text-[var(--ink)] focus:outline-none focus:border-[var(--accent)]"
             />
           </label>
@@ -481,7 +557,11 @@ export function QuickPhotoCaptureSheet({
               disabled={!previewUrl || processing || saving}
               className="px-5 py-2 rounded-lg bg-[var(--ink)] text-[var(--canvas)] text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-90"
             >
-              {saving ? '上传保存中…' : '保存到今日时光'}
+              {saving
+                ? '上传保存中…'
+                : captureDate === activeToday
+                  ? '保存到今日时光'
+                  : '归入成长时间线'}
             </button>
           </div>
         </form>

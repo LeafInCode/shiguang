@@ -14,7 +14,12 @@ import {
   StoolTexture,
   SupplementItem,
 } from '../data/sandboxSeed';
-import { getTodayLocalStr, nowHHMM } from '../utils/dateLocal';
+import {
+  addMinutesToDateTime,
+  computeSessionSpan,
+  getTodayLocalStr,
+  nowHHMM,
+} from '../utils/dateLocal';
 import { useDialogA11y } from '../utils/useDialogA11y';
 import { CARE_VISUALS } from './CareTimeline';
 
@@ -49,18 +54,25 @@ export function CareLogEditorSheet({
 }: CareLogEditorSheetProps) {
   useDialogA11y(onClose);
   const isEdit = Boolean(initial);
+  const initialDate = initial?.date || defaultDate || getTodayLocalStr();
+  const initialStart = initial?.timestamp || nowHHMM();
+  const initialDuration =
+    initial?.type === 'breast' || initial?.type === 'sleep'
+      ? initial.valueNum ?? (initial.type === 'sleep' ? 60 : 12)
+      : 12;
+  const initialSpanEnd = initial?.endTimestamp
+    ? { date: initial.endDate || initialDate, time: initial.endTimestamp }
+    : addMinutesToDateTime(initialDate, initialStart, initialDuration);
+
   const [type, setType] = useState<CareLogType>(initial?.type ?? defaultType);
-  const [date, setDate] = useState<string>(initial?.date || defaultDate || getTodayLocalStr());
-  const [timestamp, setTimestamp] = useState<string>(initial?.timestamp || nowHHMM());
+  const [date, setDate] = useState<string>(initialDate);
+  const [timestamp, setTimestamp] = useState<string>(initialStart);
+  const [endTimestamp, setEndTimestamp] = useState<string>(initialSpanEnd.time);
   const [formulaMl, setFormulaMl] = useState<number>(
     initial?.type === 'formula' ? initial.valueNum ?? 120 : 120
   );
   const [breastSide, setBreastSide] = useState<BreastSide>(initial?.breastSide ?? 'left');
-  const [durationMin, setDurationMin] = useState<number>(
-    initial?.type === 'breast' || initial?.type === 'sleep'
-      ? initial.valueNum ?? (initial.type === 'sleep' ? 60 : 12)
-      : 12
-  );
+  const [durationMin, setDurationMin] = useState<number>(initialDuration);
   const [diaperKind, setDiaperKind] = useState<DiaperKind>(
     initial?.type === 'diaper' ? detectDiaperKind(initial.summary) : '湿'
   );
@@ -73,6 +85,29 @@ export function CareLogEditorSheet({
     initial?.supplementId ?? supplements[0]?.id ?? ''
   );
   const [note, setNote] = useState<string>(initial?.note ?? '');
+
+  function updateDurationAndSyncEnd(mins: number) {
+    const clean = Math.max(1, Math.min(900, Math.round(mins) || 1));
+    setDurationMin(clean);
+    const nextEnd = addMinutesToDateTime(date, timestamp, clean);
+    setEndTimestamp(nextEnd.time);
+  }
+
+  function updateStartTime(nextStart: string) {
+    setTimestamp(nextStart);
+    if (type === 'sleep' || type === 'breast') {
+      const nextEnd = addMinutesToDateTime(date, nextStart, durationMin);
+      setEndTimestamp(nextEnd.time);
+    }
+  }
+
+  function updateEndTime(nextEnd: string) {
+    setEndTimestamp(nextEnd);
+    if (timestamp && nextEnd) {
+      const span = computeSessionSpan(date, timestamp, nextEnd);
+      setDurationMin(Math.min(900, span.minutes));
+    }
+  }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -95,19 +130,31 @@ export function CareLogEditorSheet({
       base.detail = isEdit ? '瓶喂 · 已修订' : '瓶喂补记';
     } else if (type === 'breast') {
       const mins = Math.max(1, Math.min(180, Math.round(durationMin) || 10));
+      const span = computeSessionSpan(date, timestamp, endTimestamp || timestamp);
       const sideLabel = breastSide === 'left' ? '左侧' : breastSide === 'right' ? '右侧' : '双侧';
       base.summary = `亲喂 · ${sideLabel} ${mins} 分钟`;
       base.valueNum = mins;
       base.breastSide = breastSide;
+      base.endTimestamp = endTimestamp || undefined;
+      if (span.endDate !== date) base.endDate = span.endDate;
       base.detail = isEdit ? '亲喂 · 已修订' : '亲喂补记';
     } else if (type === 'sleep') {
       const mins = Math.max(1, Math.min(900, Math.round(durationMin) || 60));
+      const computedEnd = endTimestamp
+        ? computeSessionSpan(date, timestamp, endTimestamp)
+        : { minutes: mins, endDate: addMinutesToDateTime(date, timestamp, mins).date };
+      const finalEndTime = endTimestamp || addMinutesToDateTime(date, timestamp, mins).time;
       base.summary =
         mins >= 60
           ? `睡眠 ${Math.floor(mins / 60)} 小时 ${mins % 60} 分`
           : `小睡 ${mins} 分钟`;
       base.valueNum = mins;
-      base.detail = isEdit ? '睡眠 · 已修订' : '睡眠补记';
+      base.endTimestamp = finalEndTime;
+      if (computedEnd.endDate !== date) base.endDate = computedEnd.endDate;
+      base.detail =
+        computedEnd.endDate !== date
+          ? `跨夜 ${timestamp}–次日 ${finalEndTime}`
+          : `起止 ${timestamp}–${finalEndTime}`;
     } else if (type === 'diaper') {
       const hasStool = diaperKind === '大便' || diaperKind === '混合';
       const stoolSuffix =
@@ -199,7 +246,9 @@ export function CareLogEditorSheet({
           {/* Date & Time */}
           <div className="grid grid-cols-2 gap-3.5">
             <label className="space-y-1.5 text-xs">
-              <span className="text-[var(--ink-secondary)]">日期</span>
+              <span className="text-[var(--ink-secondary)]">
+                {type === 'sleep' ? '入睡日期' : '日期'}
+              </span>
               <input
                 type="date"
                 value={date}
@@ -208,15 +257,32 @@ export function CareLogEditorSheet({
               />
             </label>
             <label className="space-y-1.5 text-xs">
-              <span className="text-[var(--ink-secondary)]">时间</span>
+              <span className="text-[var(--ink-secondary)]">
+                {type === 'sleep' ? '入睡时间' : type === 'breast' ? '开始时间' : '时间'}
+              </span>
               <input
                 type="time"
                 value={timestamp}
-                onChange={(e) => setTimestamp(e.target.value)}
+                onChange={(e) => updateStartTime(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-base sm:text-sm font-mono tabular-nums text-[var(--ink)] focus:outline-none focus:border-[var(--accent)]"
               />
             </label>
           </div>
+
+          {(type === 'sleep' || type === 'breast') && (
+            <div className="flex items-center justify-between gap-3 rounded-lg bg-[var(--surface-muted)]/60 px-3 py-2.5 text-xs">
+              <span className="text-[var(--ink-secondary)] shrink-0">
+                {type === 'sleep' ? '醒来时间' : '结束时间'}
+                {endTimestamp && endTimestamp < timestamp ? '（次日）' : ''}
+              </span>
+              <input
+                type="time"
+                value={endTimestamp}
+                onChange={(e) => updateEndTime(e.target.value)}
+                className="px-2.5 py-1 rounded-md bg-[var(--surface)] border border-[var(--border)] text-sm font-mono tabular-nums text-[var(--ink)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+          )}
 
           {/* Type-specific inputs */}
           {type === 'formula' && (
@@ -301,7 +367,7 @@ export function CareLogEditorSheet({
                   min={1}
                   max={180}
                   value={durationMin}
-                  onChange={(e) => setDurationMin(Number(e.target.value))}
+                  onChange={(e) => updateDurationAndSyncEnd(Number(e.target.value))}
                   className="w-28 px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-base sm:text-sm font-mono tabular-nums text-[var(--ink)]"
                 />
               </label>
@@ -316,7 +382,7 @@ export function CareLogEditorSheet({
                   <button
                     key={m}
                     type="button"
-                    onClick={() => setDurationMin(m)}
+                    onClick={() => updateDurationAndSyncEnd(m)}
                     className={`px-3 py-1 rounded-full text-xs font-mono tabular-nums cursor-pointer ${
                       durationMin === m
                         ? `${CARE_VISUALS.sleep.dotBg} text-white`
@@ -333,7 +399,7 @@ export function CareLogEditorSheet({
                   min={1}
                   max={900}
                   value={durationMin}
-                  onChange={(e) => setDurationMin(Number(e.target.value))}
+                  onChange={(e) => updateDurationAndSyncEnd(Number(e.target.value))}
                   className="w-24 px-3 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-base sm:text-sm font-mono tabular-nums text-[var(--ink)] text-center"
                 />
                 <span className="text-xs text-[var(--ink-muted)]">

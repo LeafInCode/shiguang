@@ -8,6 +8,7 @@ import {
   TrashItem,
 } from './data/domainTypes';
 import {
+  ActiveTimerState,
   CareLogItem,
   DEFAULT_SUPPLEMENTS,
   GrowthRecord,
@@ -68,12 +69,28 @@ const STORAGE_KEYS = {
   checklist: 'shiguang:checklist',
   pendingOfflineKeys: 'shiguang:pendingOfflineKeys',
   tombstones: 'shiguang:tombstones',
+  activeTimer: 'shiguang:activeTimer',
   demoHintDismissed: 'shiguang:demoHintDismissed',
 };
 
 interface DeletionTombstone {
   id: string;
   deletedAt: number;
+}
+
+function normalizeActiveTimer(raw: unknown): ActiveTimerState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ActiveTimerState>;
+  if ((obj.mode !== 'breast' && obj.mode !== 'sleep') || typeof obj.startedAt !== 'number') {
+    return null;
+  }
+  return {
+    id: typeof obj.id === 'string' && obj.id ? obj.id : `tm-${obj.startedAt}`,
+    mode: obj.mode,
+    startedAt: obj.startedAt,
+    breastSide: obj.breastSide,
+    caregiver: typeof obj.caregiver === 'string' ? obj.caregiver : undefined,
+  };
 }
 
 function nowTimeStr(): string {
@@ -158,6 +175,9 @@ export default function App() {
   const [checkedIds, setCheckedIds] = useState<string[]>(() =>
     loadLocalState(STORAGE_KEYS.checklist, ['host-tailscale', 'strip-exif'])
   );
+  const [activeTimer, setActiveTimer] = useState<ActiveTimerState | null>(() =>
+    normalizeActiveTimer(loadLocalState<unknown>(STORAGE_KEYS.activeTimer, null))
+  );
 
   // Local SQLite / LAN server sync state
   const [lanStatus, setLanStatus] = useState<LanConnectionState>('checking');
@@ -172,6 +192,9 @@ export default function App() {
   const [lanMessage, setLanMessage] = useState('');
   const [lanHydrated, setLanHydrated] = useState(false);
   const [remoteApplySeq, setRemoteApplySeq] = useState(0);
+  const [remoteSyncNotice, setRemoteSyncNotice] = useState<{ seq: number; message: string } | null>(
+    null
+  );
   const versionsRef = useRef<Record<string, number>>({});
   const lastPushedJsonRef = useRef<Record<string, string>>({});
   const prevLocalJsonRef = useRef<Record<string, string> | null>(null);
@@ -232,6 +255,7 @@ export default function App() {
   useEffect(() => persist(STORAGE_KEYS.solids, solids), [solids]);
   useEffect(() => persist(STORAGE_KEYS.checklist, checkedIds), [checkedIds]);
   useEffect(() => persist(STORAGE_KEYS.tombstones, tombstones), [tombstones]);
+  useEffect(() => persist(STORAGE_KEYS.activeTimer, activeTimer), [activeTimer]);
 
   function getDeletedIdSet(extra?: DeletionTombstone[]): Set<string> {
     const cutoff = Date.now() - 30 * 86400000;
@@ -311,6 +335,14 @@ export default function App() {
   }
 
   function mergeConflictValue(key: string, localVal: unknown, remoteVal: unknown): unknown | null {
+    if (key === 'activeTimer') {
+      const localTimer = normalizeActiveTimer(localVal);
+      const remoteTimer = normalizeActiveTimer(remoteVal);
+      if (!localTimer && !remoteTimer) return null;
+      if (!localTimer) return null; // Local explicitly stopped/cleared timer
+      if (!remoteTimer) return localTimer; // Local started a timer after remote stopped
+      return localTimer.startedAt >= remoteTimer.startedAt ? localTimer : remoteTimer;
+    }
     if (Array.isArray(localVal) && Array.isArray(remoteVal)) {
       if (key === 'tombstones') {
         return mergeById(
@@ -369,6 +401,15 @@ export default function App() {
     setIf<TrashItem[]>('trashItems', setTrashItems);
     setIf<AuditLogEntry[]>('auditLogs', setAuditLogs);
     setIf<DeletionTombstone[]>('tombstones', setTombstones);
+    if (collections.activeTimer) {
+      const rec = collections.activeTimer;
+      const normalized = normalizeActiveTimer(rec.value);
+      const json = JSON.stringify(normalized);
+      versionsRef.current.activeTimer = rec.version;
+      lastPushedJsonRef.current.activeTimer = json;
+      prevLocalJsonRef.current.activeTimer = json;
+      setActiveTimer(normalized);
+    }
     setRemoteApplySeq((seq) => seq + 1);
   }
 
@@ -386,6 +427,7 @@ export default function App() {
       trashItems,
       auditLogs,
       tombstones,
+      activeTimer,
     };
   }
 
@@ -453,6 +495,15 @@ export default function App() {
               resolvedCollections[key] = pushed.record;
             } else {
               resolvedCollections[key] = { value: localVal, version: remoteRec.version };
+            }
+            mergedOfflineCount += 1;
+          } else if (key === 'activeTimer') {
+            const mergedTimer = mergeConflictValue('activeTimer', localVal, remoteRec.value);
+            const pushed = await pushCollection(key, mergedTimer, remoteRec.version);
+            if (pushed.status === 'ok') {
+              resolvedCollections[key] = pushed.record;
+            } else {
+              resolvedCollections[key] = { value: mergedTimer, version: remoteRec.version };
             }
             mergedOfflineCount += 1;
           }
@@ -536,6 +587,22 @@ export default function App() {
       if (hasUpdates) {
         applyRemoteCollections(updatedCollections);
         setLanLastSyncedAt(nowTimeStr());
+        const notableKeys = Object.keys(updatedCollections).filter(
+          (k) =>
+            k === 'careLogs' ||
+            k === 'timeline' ||
+            k === 'activeTimer' ||
+            k === 'healthLogs' ||
+            k === 'growthRecords'
+        );
+        if (notableKeys.length > 0) {
+          setRemoteSyncNotice((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            message: updatedCollections.activeTimer
+              ? '已同步家人端最新计时与照护记录'
+              : '已同步家人最新记录',
+          }));
+        }
       }
       setLanStats(res.stats);
     } finally {
@@ -804,6 +871,7 @@ export default function App() {
     trashItems,
     auditLogs,
     tombstones,
+    activeTimer,
   ]);
 
   // Debounced auto-sync to local SQLite server when connected and hydrated (admin role only)
@@ -832,6 +900,7 @@ export default function App() {
     trashItems,
     auditLogs,
     tombstones,
+    activeTimer,
   ]);
 
   const pendingLocalPhotoCount = timeline.filter(
@@ -937,6 +1006,14 @@ export default function App() {
     addAudit(
       entry.mediaType === 'video' ? '新增成长视频' : '新增成长瞬影',
       `${entry.title}${entry.exifStripped ? '（已剥离 EXIF）' : ''}`
+    );
+  }
+
+  function handleUpdateTimeline(updated: TimelineEntry) {
+    setTimeline((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    addAudit(
+      '编辑成长瞬影',
+      `${updated.date}${updated.time ? ` ${updated.time}` : ''} · ${updated.title}`
     );
   }
 
@@ -1216,6 +1293,7 @@ export default function App() {
   }
 
   function handleSaveVaccine(item: VaccineItem, isNew: boolean) {
+    clearTombstone(item.id);
     setVaccines((prev) => {
       if (isNew) {
         return [...prev, item].sort((a, b) => a.monthDue - b.monthDue);
@@ -1230,6 +1308,7 @@ export default function App() {
 
   function handleDeleteVaccine(id: string) {
     const target = vaccines.find((v) => v.id === id);
+    recordTombstone(id);
     setVaccines((prev) => prev.filter((v) => v.id !== id));
     if (target) {
       const detail = `${target.name}（${target.dose}）`;
@@ -1238,12 +1317,14 @@ export default function App() {
   }
 
   function handleSaveMilestone(item: MilestoneItem, isNew: boolean) {
+    clearTombstone(item.id);
     setMilestones((prev) => (isNew ? [...prev, item] : prev.map((m) => (m.id === item.id ? item : m))));
     addAudit(isNew ? '新增里程碑' : '编辑里程碑', item.title);
   }
 
   function handleDeleteMilestone(id: string) {
     const target = milestones.find((m) => m.id === id);
+    recordTombstone(id);
     setMilestones((prev) => prev.filter((m) => m.id !== id));
     if (target) {
       addAudit('删除里程碑', target.title);
@@ -1302,6 +1383,7 @@ export default function App() {
     setSolids(DEFAULT_SOLIDS);
     setTrashItems([]);
     setTombstones([]);
+    setActiveTimer(null);
     setDemoHintDismissed(false);
     saveLocalState(STORAGE_KEYS.demoHintDismissed, false);
     setStorageWarning('');
@@ -1350,6 +1432,7 @@ export default function App() {
     );
     setTrashItems([]);
     setTombstones([]);
+    setActiveTimer(null);
     setDemoHintDismissed(true);
     saveLocalState(STORAGE_KEYS.demoHintDismissed, true);
     setStorageWarning('');
@@ -1565,6 +1648,9 @@ export default function App() {
           <ParentSanctuary
             profile={profile}
             todayStr={todayStr}
+            activeTimer={activeTimer}
+            onChangeActiveTimer={setActiveTimer}
+            remoteSyncNotice={remoteSyncNotice}
             isDemoProfile={isDemoProfile}
             onStartFreshFromHome={handleStartFresh}
             onDismissDemoHint={() => {
@@ -1585,6 +1671,7 @@ export default function App() {
             onAddHealthLog={handleAddHealthLog}
             onDeleteHealthLog={handleDeleteHealthLog}
             onAddTimeline={handleAddTimeline}
+            onUpdateTimeline={handleUpdateTimeline}
             onToggleHeart={handleToggleHeart}
             onDeleteTimeline={handleDeleteTimeline}
             onRestoreTimelineById={handleRestoreTimelineById}

@@ -7,7 +7,13 @@ import {
   MilestoneItem,
   TimelineEntry,
 } from '../data/sandboxSeed';
-import { formatMonthKey, formatMonthLabel, getTodayLocalStr } from '../utils/dateLocal';
+import {
+  compareTimelineEntriesDesc,
+  formatEntryDateTime,
+  formatMonthKey,
+  formatMonthLabel,
+  getTodayLocalStr,
+} from '../utils/dateLocal';
 import { isVideoMediaRef, SafeImage } from './SafeImage';
 
 interface MonthlyKeepsakeViewProps {
@@ -68,7 +74,7 @@ export function MonthlyKeepsakeView({
         !isVideoMediaRef(t.imageUrl, t.mediaType) &&
         formatMonthKey(t.date) === activeMonthKey
     );
-    return [...inMonth].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
+    return [...inMonth].sort(compareTimelineEntriesDesc).slice(0, 5);
   }, [timeline, activeMonthKey]);
 
   const monthCareLogs = useMemo(
@@ -220,7 +226,7 @@ export function MonthlyKeepsakeView({
                   {featuredPhotos[0].title}
                 </p>
                 <p className="text-xs font-mono text-[var(--ink-muted)] tabular-nums">
-                  {featuredPhotos[0].date} · {featuredPhotos[0].ageTag}
+                  {formatEntryDateTime(featuredPhotos[0].date, featuredPhotos[0].time)} · {featuredPhotos[0].ageTag}
                 </p>
               </figcaption>
               <p className="text-sm leading-relaxed text-[var(--ink-secondary)] max-w-2xl">
@@ -243,7 +249,7 @@ export function MonthlyKeepsakeView({
                     <figcaption className="space-y-1">
                       <p className="font-serif text-base text-[var(--ink)]">{item.title}</p>
                       <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                        {item.date} · {item.ageTag}
+                        {formatEntryDateTime(item.date, item.time)} · {item.ageTag}
                       </p>
                       <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
                         {item.note}

@@ -1,6 +1,7 @@
 export interface TimelineEntry {
   id: string;
   date: string;
+  time?: string; // HH:MM capture time
   monthLabel: string;
   ageTag: string;
   title: string;
@@ -59,11 +60,21 @@ export const DEFAULT_SUPPLEMENTS: SupplementItem[] = [
   { id: 'sup-d3', name: '维生素 D3', dose: '400 IU', note: '按儿保医嘱与 AD 隔天或错开' },
 ];
 
+export interface ActiveTimerState {
+  id: string;
+  mode: 'breast' | 'sleep';
+  startedAt: number; // epoch ms
+  breastSide?: BreastSide;
+  caregiver?: string;
+}
+
 export interface CareLogItem {
   id: string;
-  date: string; // YYYY-MM-DD
+  date: string; // YYYY-MM-DD (start date)
   type: CareLogType;
-  timestamp: string; // HH:MM
+  timestamp: string; // HH:MM (start time)
+  endDate?: string; // YYYY-MM-DD (set when crossing midnight)
+  endTimestamp?: string; // HH:MM (end time for sleep/breast sessions)
   summary: string;
   detail: string;
   valueNum?: number; // ml for formula, minutes for breast/sleep
