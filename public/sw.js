@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shiguang-shell-v1';
+const CACHE_NAME = 'shiguang-shell-v2';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -47,18 +47,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-First for HTML navigation so fresh deploys show up while offline still opens the app shell
+  // Network-First with 2.5s timeout fallback so flaky Wi-Fi/evening stalls never leave a blank screen hanging
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
+      (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        try {
+          const response = await fetch(request, { signal: controller.signal });
+          clearTimeout(timer);
           if (response.ok) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
           }
           return response;
-        })
-        .catch(() => caches.match('/') || caches.match('/index.html'))
+        } catch {
+          clearTimeout(timer);
+          const cached = (await caches.match('/')) || (await caches.match('/index.html'));
+          if (cached) return cached;
+          return fetch(request);
+        }
+      })()
     );
     return;
   }
@@ -84,8 +93,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-While-Revalidate for same-origin static assets
+  // Cache-First for immutable content-hashed /assets/ bundles; Stale-While-Revalidate for other static assets
   if (url.origin === self.location.origin) {
+    if (url.pathname.startsWith('/assets/')) {
+      event.respondWith(
+        caches.match(request).then(
+          (cached) =>
+            cached ||
+            fetch(request).then((response) => {
+              if (response.ok) {
+                const copy = response.clone();
+                caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+              }
+              return response;
+            })
+        )
+      );
+      return;
+    }
     event.respondWith(
       caches.match(request).then((cached) => {
         const networkFetch = fetch(request)

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import {
   Baby,
   Check,
@@ -13,12 +13,13 @@ import { AuditLogEntry, BabyProfile, TrashItem } from '../data/domainTypes';
 import { LanConnectionState, LanServerPanel } from './LanServerPanel';
 import { ServerStats } from '../utils/lanSync';
 
-const EncryptionLabSection = lazy(() =>
-  import('./EncryptionLabSection').then((m) => ({ default: m.EncryptionLabSection }))
-);
-const XiaomiBlueprintSection = lazy(() =>
-  import('./XiaomiBlueprintSection').then((m) => ({ default: m.XiaomiBlueprintSection }))
-);
+const loadEncryptionLabSection = () =>
+  import('./EncryptionLabSection').then((m) => ({ default: m.EncryptionLabSection }));
+const loadXiaomiBlueprintSection = () =>
+  import('./XiaomiBlueprintSection').then((m) => ({ default: m.XiaomiBlueprintSection }));
+
+const EncryptionLabSection = lazy(loadEncryptionLabSection);
+const XiaomiBlueprintSection = lazy(loadXiaomiBlueprintSection);
 
 type AdminTab = 'sync-backup' | 'governance' | 'xiaomi';
 
@@ -29,7 +30,7 @@ interface AdminConsoleViewProps {
   onRestoreTrash: (id: string) => void;
   onPurgeTrash: (id: string) => void;
   auditLogs: AuditLogEntry[];
-  getVaultSnapshot: () => unknown;
+  getVaultSnapshot: () => unknown | Promise<unknown>;
   onRestoreSnapshot: (data: unknown) => void;
   onAudit: (action: string, detail: string) => void;
   checkedIds: string[];
@@ -65,6 +66,23 @@ export function AdminConsoleView(props: AdminConsoleViewProps) {
   const [tab, setTab] = useState<AdminTab>('sync-backup');
   const [copiedElderLink, setCopiedElderLink] = useState(false);
   const [confirmFresh, setConfirmFresh] = useState(false);
+
+  useEffect(() => {
+    const prefetchAdminTabs = () => {
+      void loadEncryptionLabSection().catch(() => {});
+      void loadXiaomiBlueprintSection().catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(prefetchAdminTabs, { timeout: 2500 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(prefetchAdminTabs, 1200);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   async function handleCopyElderLink() {
     const url = `${window.location.origin}/?view=elder`;

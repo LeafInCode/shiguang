@@ -860,21 +860,80 @@ describe('HTTP API End-to-End Streaming, Range 206 & Elder RBAC', () => {
     assert.match(deltaEventText, /"op":"upsert"/);
     assert.match(deltaEventText, /"id":"tl-delta-1"/);
 
-    // Indexed cursor page endpoint
-    const pageRes = await fetch(`${baseUrl}/api/timeline/page?limit=1&offset=0&month=2026-10`, {
-      headers: { Cookie: b2Cookie },
-    });
+    // Indexed cursor page endpoint with month summaries & exists flag
+    const pageRes = await fetch(
+      `${baseUrl}/api/timeline/page?limit=1&offset=0&month=2026-10&includeMonths=1`,
+      {
+        headers: { Cookie: b2Cookie },
+      }
+    );
     assert.equal(pageRes.status, 200);
     const pageJson = (await pageRes.json()) as {
       items: Array<{ id: string }>;
       total: number;
       hasMore: boolean;
       nextOffset: number;
+      exists: boolean;
+      nextCursor: { date: string; time: string; seq: number; id: string } | null;
+      months?: Array<{ key: string; count: number }>;
     };
     assert.equal(pageJson.items.length, 1);
     assert.equal(pageJson.items[0].id, 'tl-delta-1');
     assert.equal(pageJson.hasMore, true);
     assert.equal(pageJson.nextOffset, 1);
+    assert.equal(pageJson.exists, true);
+    assert.ok(pageJson.nextCursor && pageJson.nextCursor.id === 'tl-delta-1');
+    assert.ok(Array.isArray(pageJson.months) && pageJson.months.some((m) => m.key === '2026-10'));
+
+    // Concurrent insert of a newer row between page 1 and page 2 must NOT shift cursor page 2
+    const insertBetweenRes = await fetch(`${baseUrl}/api/items/timeline/tl-delta-newest`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({
+        item: {
+          id: 'tl-delta-newest',
+          date: '2026-10-09',
+          time: '09:00',
+          title: '翻页期间新插入',
+          note: '验证游标分页不重复不漏项',
+          tags: ['原图'],
+          hearts: 0,
+        },
+      }),
+    });
+    assert.equal(insertBetweenRes.status, 200);
+    // Drain SSE event for tl-delta-newest before testing delete event below
+    await deltaReader.read();
+
+    const cur = pageJson.nextCursor!;
+    const page2Res = await fetch(
+      `${baseUrl}/api/timeline/page?limit=5&month=2026-10&beforeDate=${encodeURIComponent(cur.date)}&beforeTime=${encodeURIComponent(cur.time)}&beforeSeq=${cur.seq}&beforeId=${encodeURIComponent(cur.id)}`,
+      { headers: { Cookie: b2Cookie } }
+    );
+    assert.equal(page2Res.status, 200);
+    const page2Json = (await page2Res.json()) as { items: Array<{ id: string }> };
+    assert.ok(page2Json.items.length >= 1);
+    assert.ok(!page2Json.items.some((x) => x.id === 'tl-delta-1'));
+    assert.ok(!page2Json.items.some((x) => x.id === 'tl-delta-newest'));
+
+    // Cleanup inserted test item
+    const cleanNewestRes = await fetch(`${baseUrl}/api/items/timeline/tl-delta-newest`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: b1Cookie,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://family.example.com',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(cleanNewestRes.status, 200);
+    await deltaReader.read();
 
     // Elder cannot call granular write/delete endpoints
     const elderForbiddenItem = await fetch(`${baseUrl}/api/items/timeline/tl-delta-1`, {

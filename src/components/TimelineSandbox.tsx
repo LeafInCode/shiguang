@@ -67,6 +67,12 @@ interface PendingBatchItem {
 
 interface TimelineSandboxProps {
   entries: TimelineEntry[];
+  totalCount?: number;
+  monthCounts?: Array<{ key: string; count: number }> | null;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void | Promise<void>;
+  onLoadMonth?: (monthKey: string) => void | Promise<void>;
   defaultAgeDays?: number;
   birthDate?: string;
   canWrite: boolean;
@@ -81,6 +87,12 @@ interface TimelineSandboxProps {
 
 export function TimelineSandbox({
   entries,
+  totalCount,
+  monthCounts,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  onLoadMonth,
   defaultAgeDays,
   birthDate,
   canWrite,
@@ -170,16 +182,57 @@ export function TimelineSandbox({
     };
   }, []);
 
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hasMore || loadingMore || !onLoadMore) return;
+    if (timeScope === 'month' && selectedMonth !== 'all') return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        if (obsEntries.some((item) => item.isIntersecting)) {
+          void onLoadMore();
+        }
+      },
+      { rootMargin: '600px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, onLoadMore, timeScope, selectedMonth, entries.length]);
+
+  useEffect(() => {
+    if (timeScope === 'month' && selectedMonth !== 'all' && onLoadMonth) {
+      void onLoadMonth(selectedMonth);
+    }
+  }, [timeScope, selectedMonth, onLoadMonth]);
+
+  const monthCountLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    if (Array.isArray(monthCounts)) {
+      for (const m of monthCounts) map.set(m.key, m.count);
+    }
+    return map;
+  }, [monthCounts]);
+
   const monthOptions = useMemo(() => {
     const map = new Map<string, { key: string; label: string; count: number }>();
+    if (Array.isArray(monthCounts) && monthCounts.length > 0) {
+      for (const m of monthCounts) {
+        map.set(m.key, { key: m.key, label: formatMonthLabel(`${m.key}-01`), count: m.count });
+      }
+    }
     entries.forEach((e) => {
       const key = formatMonthKey(e.date);
       const existing = map.get(key);
-      if (existing) existing.count += 1;
-      else map.set(key, { key, label: formatMonthLabel(e.date), count: 1 });
+      if (existing) {
+        if (!monthCountLookup.has(key)) existing.count += 1;
+      } else {
+        map.set(key, { key, label: formatMonthLabel(e.date), count: 1 });
+      }
     });
     return Array.from(map.values()).sort((a, b) => b.key.localeCompare(a.key));
-  }, [entries]);
+  }, [entries, monthCounts, monthCountLookup]);
 
   const allTags = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -223,11 +276,13 @@ export function TimelineSandbox({
   const virtualGridRows = useMemo<VirtualGridRow[]>(() => {
     const rows: VirtualGridRow[] = [];
     groupedByMonth.forEach((group, groupIdx) => {
+      const serverMonthCount =
+        tagFilter === '全部' && timeScope !== 'week' ? monthCountLookup.get(group.key) : undefined;
       rows.push({
         kind: 'header',
         key: `hdr:${group.key}`,
         label: group.label,
-        count: group.items.length,
+        count: serverMonthCount ?? group.items.length,
         isFirstGroup: groupIdx === 0,
       });
       for (let i = 0; i < group.items.length; i += gridCols) {
@@ -739,6 +794,7 @@ export function TimelineSandbox({
         <VirtualFixedRowList
           rows={virtualGridRows}
           getRowKey={(row) => row.key}
+          isStickyRow={(row) => row.kind === 'header'}
           getRowHeight={(row, containerWidth, viewportWidth) => {
             if (row.kind === 'header') {
               return row.isFirstGroup ? 44 : 68;
@@ -747,13 +803,13 @@ export function TimelineSandbox({
             const tile = Math.max(72, Math.floor((containerWidth - gap * (gridCols - 1)) / gridCols));
             return tile + gap;
           }}
-          renderRow={(row) => {
+          renderRow={(row, rowIndex, _containerWidth, _viewportWidth, isPinned) => {
             if (row.kind === 'header') {
               return (
                 <div
                   className={`${
-                    row.isFirstGroup ? '' : 'pt-6 '
-                  }pb-2.5 bg-[var(--canvas)]/96 border-b border-[var(--border)]/45 mb-2.5 flex items-baseline justify-between`}
+                    isPinned ? 'pt-2.5 ' : row.isFirstGroup ? '' : 'pt-6 '
+                  }pb-2.5 bg-[var(--canvas)]/96 backdrop-blur-sm border-b border-[var(--border)]/45 mb-2.5 flex items-baseline justify-between`}
                 >
                   <h3 className="font-serif text-base sm:text-lg text-[var(--ink)]">{row.label}</h3>
                   <span className="text-xs text-[var(--ink-muted)] tabular-nums">
@@ -778,6 +834,7 @@ export function TimelineSandbox({
                       alt={entry.imageAlt || entry.title}
                       mediaType={entry.mediaType}
                       compact
+                      priority={rowIndex <= 4}
                       className="w-full h-full object-cover md:transition-transform md:duration-300 md:group-hover:scale-[1.03]"
                       fallbackTitle={entry.title}
                     />
@@ -803,7 +860,7 @@ export function TimelineSandbox({
         /* Editorial story mode with variable-height sliding-window virtualization */
         <div className="space-y-10 sm:space-y-16">
           {leadEntry && (
-            <article className="cv-card group grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-12 items-center">
+            <article className="group grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-12 items-center">
               {leadEntry.imageUrl &&
                 (isVideoMediaRef(leadEntry.imageUrl, leadEntry.mediaType) ? (
                   <div className="relative lg:col-span-7 aspect-[4/3] rounded-2xl overflow-hidden bg-black">
@@ -812,6 +869,7 @@ export function TimelineSandbox({
                       thumbSrc={leadEntry.thumbUrl}
                       alt={leadEntry.imageAlt || leadEntry.title}
                       mediaType="video"
+                      priority
                       className="w-full h-full object-contain"
                       fallbackTitle={leadEntry.title}
                     />
@@ -835,6 +893,7 @@ export function TimelineSandbox({
                       thumbSrc={leadEntry.thumbUrl}
                       alt={leadEntry.imageAlt || leadEntry.title}
                       mediaType={leadEntry.mediaType}
+                      priority
                       className="w-full h-full object-cover md:transition-transform md:duration-500 md:group-hover:scale-[1.015]"
                       fallbackTitle={leadEntry.title}
                     />
@@ -915,10 +974,10 @@ export function TimelineSandbox({
                 gapY={44}
                 overscanPx={1100}
                 directRenderThreshold={8}
-                renderItem={(row) => (
+                renderItem={(row, rowIdx) => (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-10 lg:gap-12">
                     {row.map((entry) => (
-                      <article key={entry.id} className="cv-card group space-y-4">
+                      <article key={entry.id} className="group space-y-4">
                         {entry.imageUrl &&
                           (isVideoMediaRef(entry.imageUrl, entry.mediaType) ? (
                             <div className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-black">
@@ -927,6 +986,7 @@ export function TimelineSandbox({
                                 thumbSrc={entry.thumbUrl}
                                 alt={entry.imageAlt || entry.title}
                                 mediaType="video"
+                                priority={rowIdx < 2}
                                 className="w-full h-full object-contain"
                                 fallbackTitle={entry.title}
                               />
@@ -950,6 +1010,7 @@ export function TimelineSandbox({
                                 thumbSrc={entry.thumbUrl}
                                 alt={entry.imageAlt || entry.title}
                                 mediaType={entry.mediaType}
+                                priority={rowIdx < 2}
                                 className="w-full h-full object-cover md:transition-transform md:duration-500 md:group-hover:scale-[1.02]"
                                 fallbackTitle={entry.title}
                               />
@@ -1001,6 +1062,28 @@ export function TimelineSandbox({
             </div>
           )}
         </div>
+      )}
+
+      {hasMore && !(timeScope === 'month' && selectedMonth !== 'all') && (
+        <div
+          ref={loadMoreSentinelRef}
+          className="pt-4 pb-2 flex flex-col items-center justify-center gap-2"
+        >
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={() => onLoadMore?.()}
+            className="px-5 py-2.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] text-xs text-[var(--ink)] hover:bg-[var(--surface-muted)] transition-colors cursor-pointer disabled:opacity-60 tabular-nums"
+          >
+            {loadingMore
+              ? '正在加载更多回忆…'
+              : `加载更多回忆（已显示 ${entries.length} / ${Math.max(totalCount ?? entries.length, entries.length)}）`}
+          </button>
+        </div>
+      )}
+
+      {loadingMore && timeScope === 'month' && selectedMonth !== 'all' && (
+        <p className="py-3 text-center text-xs text-[var(--ink-muted)]">正在加载该月全部照片…</p>
       )}
 
       {/* Quiet local IndexedDB storage footprint hint */}

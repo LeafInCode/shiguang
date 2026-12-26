@@ -110,7 +110,15 @@ export interface VirtualFixedRowListProps<T> {
   rows: T[];
   getRowKey: (row: T) => string;
   getRowHeight: (row: T, containerWidth: number, viewportWidth: number) => number;
-  renderRow: (row: T, index: number, containerWidth: number, viewportWidth: number) => React.ReactNode;
+  renderRow: (
+    row: T,
+    index: number,
+    containerWidth: number,
+    viewportWidth: number,
+    isPinned?: boolean
+  ) => React.ReactNode;
+  isStickyRow?: (row: T) => boolean;
+  stickyHeaderClassName?: string;
   overscanPx?: number;
   directRenderThreshold?: number;
   className?: string;
@@ -125,6 +133,8 @@ export function VirtualFixedRowList<T>({
   getRowKey,
   getRowHeight,
   renderRow,
+  isStickyRow,
+  stickyHeaderClassName = 'sticky top-24 sm:top-16 z-20',
   overscanPx = 900,
   directRenderThreshold = 18,
   className = '',
@@ -149,11 +159,18 @@ export function VirtualFixedRowList<T>({
   if (rows.length <= directRenderThreshold) {
     return (
       <div ref={containerRef} className={className}>
-        {rows.map((row, idx) => (
-          <React.Fragment key={getRowKey(row)}>
-            {renderRow(row, idx, containerWidth, viewportWidth)}
-          </React.Fragment>
-        ))}
+        {rows.map((row, idx) => {
+          const sticky = Boolean(isStickyRow?.(row));
+          return sticky ? (
+            <div key={getRowKey(row)} className={stickyHeaderClassName}>
+              {renderRow(row, idx, containerWidth, viewportWidth)}
+            </div>
+          ) : (
+            <React.Fragment key={getRowKey(row)}>
+              {renderRow(row, idx, containerWidth, viewportWidth)}
+            </React.Fragment>
+          );
+        })}
       </div>
     );
   }
@@ -169,6 +186,19 @@ export function VirtualFixedRowList<T>({
   );
   const rawEndIdx = binarySearchLastTopBefore(layout.offsets, maxY);
   const endIdx = Math.max(startIdx - 1, Math.min(rows.length - 1, rawEndIdx));
+
+  // Find the active section header that has scrolled above the viewport top
+  let activeStickyIdx = -1;
+  if (isStickyRow && relTop > 0) {
+    const topBarOffset = viewportWidth >= 640 ? 64 : 96;
+    const viewportTopIdx = binarySearchLastTopBefore(layout.offsets, relTop + topBarOffset);
+    for (let i = Math.min(rows.length - 1, viewportTopIdx); i >= 0; i--) {
+      if (isStickyRow(rows[i])) {
+        activeStickyIdx = i;
+        break;
+      }
+    }
+  }
 
   const topSpacer = startIdx < rows.length ? layout.offsets[startIdx] : layout.totalHeight;
   const bottomSpacer =
@@ -187,7 +217,14 @@ export function VirtualFixedRowList<T>({
   }
 
   return (
-    <div ref={containerRef} className={className}>
+    <div ref={containerRef} className={`relative ${className}`}>
+      {activeStickyIdx >= 0 && (
+        <div className={`${stickyHeaderClassName} pointer-events-none h-0 overflow-visible`}>
+          <div className="pointer-events-auto">
+            {renderRow(rows[activeStickyIdx], activeStickyIdx, containerWidth, viewportWidth, true)}
+          </div>
+        </div>
+      )}
       {topSpacer > 0 && <div aria-hidden="true" style={{ height: `${topSpacer}px` }} />}
       {visibleSlice}
       {bottomSpacer > 0 && <div aria-hidden="true" style={{ height: `${bottomSpacer}px` }} />}

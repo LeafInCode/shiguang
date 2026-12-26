@@ -300,6 +300,19 @@ export class LocalVaultDb {
     return `${salt.toString('hex')}:${derived.toString('hex')}`;
   }
 
+  private hashPasscodeAsync(passcode: string): Promise<string> {
+    const salt = crypto.randomBytes(16);
+    return new Promise((resolve, reject) => {
+      crypto.scrypt(passcode, salt, 64, (err, derived) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(`${salt.toString('hex')}:${derived.toString('hex')}`);
+      });
+    });
+  }
+
   verifyScryptHash(passcode: string, stored: string): boolean {
     const parts = stored.split(':');
     if (parts.length !== 2) return false;
@@ -314,6 +327,32 @@ export class LocalVaultDb {
     } catch {
       return false;
     }
+  }
+
+  private verifyScryptHashAsync(passcode: string, stored: string): Promise<boolean> {
+    const parts = stored.split(':');
+    if (parts.length !== 2) return Promise.resolve(false);
+    const saltHex = parts[0];
+    const hashHex = parts[1];
+    if (!saltHex || !hashHex) return Promise.resolve(false);
+    let salt: Buffer;
+    let expected: Buffer;
+    try {
+      salt = Buffer.from(saltHex, 'hex');
+      expected = Buffer.from(hashHex, 'hex');
+      if (expected.length === 0) return Promise.resolve(false);
+    } catch {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      crypto.scrypt(passcode, salt, expected.length, (err, actual) => {
+        if (err) {
+          resolve(false);
+          return;
+        }
+        resolve(expected.length === actual.length && crypto.timingSafeEqual(expected, actual));
+      });
+    });
   }
 
   private constantTimeEquals(aStr: string, bStr: string): boolean {
@@ -334,6 +373,25 @@ export class LocalVaultDb {
       return { ok: false, error: '口令长度需在 4 到 64 个字符之间' };
     }
     this.setInternalString(ADMIN_PASSCODE_KEY, this.hashPasscode(clean));
+    return { ok: true };
+  }
+
+  async setupPasscodeAsync(passcode: string): Promise<{ ok: boolean; error?: string }> {
+    if (this.hasEnvPasscode()) {
+      return { ok: false, error: '已通过环境变量 SHIGUANG_PASSCODE 配置口令' };
+    }
+    if (this.getStoredPasscodeHash()) {
+      return { ok: false, error: '家庭访问口令已设置，如需重置请先使用当前口令登录' };
+    }
+    const clean = passcode.trim();
+    if (clean.length < 4 || clean.length > 64) {
+      return { ok: false, error: '口令长度需在 4 到 64 个字符之间' };
+    }
+    const hashed = await this.hashPasscodeAsync(clean);
+    if (this.getStoredPasscodeHash()) {
+      return { ok: false, error: '家庭访问口令已设置，如需重置请先使用当前口令登录' };
+    }
+    this.setInternalString(ADMIN_PASSCODE_KEY, hashed);
     return { ok: true };
   }
 
@@ -365,6 +423,40 @@ export class LocalVaultDb {
     return { ok: true, enabled: true };
   }
 
+  async setElderPasscodeAsync(
+    passcode: string
+  ): Promise<{ ok: boolean; enabled: boolean; error?: string }> {
+    if (!this.isAuthEnabled()) {
+      return { ok: false, enabled: false, error: '请先启用家庭管理员主口令，再设置长辈只读口令' };
+    }
+    if (this.hasEnvElderPasscode()) {
+      return { ok: false, enabled: true, error: '已通过环境变量 SHIGUANG_ELDER_PASSCODE 固定配置' };
+    }
+    const clean = passcode.trim();
+    if (!clean) {
+      this.deleteInternalKey(ELDER_PASSCODE_KEY);
+      this.db.prepare("DELETE FROM sessions WHERE role = 'elder'").run();
+      return { ok: true, enabled: false };
+    }
+    if (clean.length < 4 || clean.length > 64) {
+      return {
+        ok: false,
+        enabled: this.isElderPasscodeEnabled(),
+        error: '长辈口令长度需在 4 到 64 位之间',
+      };
+    }
+    if (await this.verifyAdminPasscodeAsync(clean)) {
+      return {
+        ok: false,
+        enabled: this.isElderPasscodeEnabled(),
+        error: '长辈只读口令不能与父母管理员口令相同',
+      };
+    }
+    const hashed = await this.hashPasscodeAsync(clean);
+    this.setInternalString(ELDER_PASSCODE_KEY, hashed);
+    return { ok: true, enabled: true };
+  }
+
   private verifyAdminPasscode(clean: string): boolean {
     const envPass = (process.env.SHIGUANG_PASSCODE || '').trim();
     if (envPass) {
@@ -372,6 +464,15 @@ export class LocalVaultDb {
     }
     const stored = this.getStoredPasscodeHash();
     return stored ? this.verifyScryptHash(clean, stored) : false;
+  }
+
+  private async verifyAdminPasscodeAsync(clean: string): Promise<boolean> {
+    const envPass = (process.env.SHIGUANG_PASSCODE || '').trim();
+    if (envPass) {
+      return this.constantTimeEquals(clean, envPass);
+    }
+    const stored = this.getStoredPasscodeHash();
+    return stored ? this.verifyScryptHashAsync(clean, stored) : false;
   }
 
   private verifyElderPasscode(clean: string): boolean {
@@ -383,11 +484,28 @@ export class LocalVaultDb {
     return stored ? this.verifyScryptHash(clean, stored) : false;
   }
 
+  private async verifyElderPasscodeAsync(clean: string): Promise<boolean> {
+    const envElder = (process.env.SHIGUANG_ELDER_PASSCODE || '').trim();
+    if (envElder) {
+      return this.constantTimeEquals(clean, envElder);
+    }
+    const stored = this.getStoredElderPasscodeHash();
+    return stored ? this.verifyScryptHashAsync(clean, stored) : false;
+  }
+
   verifyPasscodeWithRole(passcode: string): SessionRole | null {
     const clean = passcode.trim();
     if (!clean) return null;
     if (this.verifyAdminPasscode(clean)) return 'admin';
     if (this.verifyElderPasscode(clean)) return 'elder';
+    return null;
+  }
+
+  async verifyPasscodeWithRoleAsync(passcode: string): Promise<SessionRole | null> {
+    const clean = passcode.trim();
+    if (!clean) return null;
+    if (await this.verifyAdminPasscodeAsync(clean)) return 'admin';
+    if (await this.verifyElderPasscodeAsync(clean)) return 'elder';
     return null;
   }
 
@@ -1032,45 +1150,100 @@ export class LocalVaultDb {
     limit?: number;
     offset?: number;
     monthKey?: string;
+    includeMonths?: boolean;
+    before?: {
+      date: string;
+      time: string;
+      seq: number;
+      id: string;
+    };
   }): {
     items: unknown[];
     total: number;
     hasMore: boolean;
     nextOffset: number;
+    nextCursor: { date: string; time: string; seq: number; id: string } | null;
     version: number;
+    exists: boolean;
+    months?: Array<{ key: string; count: number }>;
   } {
     const limit = Math.min(200, Math.max(1, Math.floor(opts?.limit ?? 60)));
     const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
-    const monthKey = typeof opts?.monthKey === 'string' && /^\d{4}-\d{2}$/.test(opts.monthKey)
-      ? opts.monthKey
-      : '';
+    const monthKey =
+      typeof opts?.monthKey === 'string' && /^\d{4}-\d{2}$/.test(opts.monthKey)
+        ? opts.monthKey
+        : '';
 
-    const whereClause = monthKey ? 'WHERE substr(date, 1, 7) = ?' : '';
-    const countRow = (monthKey
-      ? this.db
-          .prepare(`SELECT COUNT(*) AS cnt FROM timeline_entries ${whereClause}`)
-          .get(monthKey)
-      : this.db.prepare('SELECT COUNT(*) AS cnt FROM timeline_entries').get()) as { cnt: number };
+    const whereParts: string[] = [];
+    const whereParams: Array<string | number> = [];
+
+    if (monthKey) {
+      whereParts.push('substr(date, 1, 7) = ?');
+      whereParams.push(monthKey);
+    }
+
+    const countWhere = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM timeline_entries ${countWhere}`)
+      .get(...whereParams) as { cnt: number };
     const total = Number(countRow?.cnt || 0);
 
-    const rows = (monthKey
+    const rowWhereParts = [...whereParts];
+    const rowParams: Array<string | number> = [...whereParams];
+    const useCursor =
+      opts?.before &&
+      typeof opts.before.date === 'string' &&
+      typeof opts.before.time === 'string' &&
+      typeof opts.before.seq === 'number' &&
+      Number.isFinite(opts.before.seq) &&
+      typeof opts.before.id === 'string';
+
+    if (useCursor && opts.before) {
+      rowWhereParts.push(
+        '((date < ?) OR (date = ? AND time < ?) OR (date = ? AND time = ? AND seq > ?) OR (date = ? AND time = ? AND seq = ? AND id > ?))'
+      );
+      rowParams.push(
+        opts.before.date,
+        opts.before.date,
+        opts.before.time,
+        opts.before.date,
+        opts.before.time,
+        opts.before.seq,
+        opts.before.date,
+        opts.before.time,
+        opts.before.seq,
+        opts.before.id
+      );
+    }
+
+    const rowWhere = rowWhereParts.length > 0 ? `WHERE ${rowWhereParts.join(' AND ')}` : '';
+    const fetchLimit = limit + 1;
+    const rows = (useCursor
       ? this.db
           .prepare(
-            `SELECT data_json FROM timeline_entries ${whereClause}
-             ORDER BY date DESC, time DESC, seq ASC
-             LIMIT ? OFFSET ?`
+            `SELECT id, date, time, seq, data_json FROM timeline_entries ${rowWhere}
+             ORDER BY date DESC, time DESC, seq ASC, id ASC
+             LIMIT ?`
           )
-          .all(monthKey, limit, offset)
+          .all(...rowParams, fetchLimit)
       : this.db
           .prepare(
-            `SELECT data_json FROM timeline_entries
-             ORDER BY date DESC, time DESC, seq ASC
+            `SELECT id, date, time, seq, data_json FROM timeline_entries ${rowWhere}
+             ORDER BY date DESC, time DESC, seq ASC, id ASC
              LIMIT ? OFFSET ?`
           )
-          .all(limit, offset)) as Array<{ data_json: string }>;
+          .all(...rowParams, fetchLimit, offset)) as Array<{
+      id: string;
+      date: string;
+      time: string;
+      seq: number;
+      data_json: string;
+    }>;
 
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const items: unknown[] = [];
-    for (const r of rows) {
+    for (const r of pageRows) {
       try {
         items.push(JSON.parse(r.data_json));
       } catch {
@@ -1078,16 +1251,46 @@ export class LocalVaultDb {
       }
     }
 
+    const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+    const nextCursor =
+      hasMore && lastRow
+        ? {
+            date: lastRow.date,
+            time: lastRow.time,
+            seq: Number(lastRow.seq),
+            id: lastRow.id,
+          }
+        : null;
+
     const metaRow = this.db
       .prepare('SELECT version FROM kv_state WHERE key = ?')
       .get('timeline') as { version: number } | undefined;
 
+    let months: Array<{ key: string; count: number }> | undefined;
+    if (opts?.includeMonths) {
+      const monthRows = this.db
+        .prepare(
+          `SELECT substr(date, 1, 7) AS month_key, COUNT(*) AS cnt
+           FROM timeline_entries
+           WHERE length(date) >= 7
+           GROUP BY month_key
+           ORDER BY month_key DESC`
+        )
+        .all() as Array<{ month_key: string; cnt: number }>;
+      months = monthRows
+        .filter((m) => /^\d{4}-\d{2}$/.test(m.month_key))
+        .map((m) => ({ key: m.month_key, count: Number(m.cnt || 0) }));
+    }
+
     return {
       items,
       total,
-      hasMore: offset + items.length < total,
-      nextOffset: offset + items.length,
+      hasMore,
+      nextOffset: useCursor ? offset + pageRows.length : offset + pageRows.length,
+      nextCursor,
       version: Number(metaRow?.version || 0),
+      exists: Boolean(metaRow) || total > 0,
+      ...(months ? { months } : {}),
     };
   }
 
@@ -1096,8 +1299,16 @@ export class LocalVaultDb {
     action: 'heart' | 'note';
     author?: string;
     text?: string;
+    includeFullTimeline?: boolean;
   }):
-    | { ok: true; timeline: StateRecord; item: Record<string, unknown>; auditLogs?: StateRecord }
+    | {
+        ok: true;
+        timeline: StateRecord;
+        version: number;
+        updatedAt: string;
+        item: Record<string, unknown>;
+        auditLogs?: StateRecord;
+      }
     | { ok: false; status: number; error: string } {
     const row = this.db
       .prepare('SELECT data_json FROM timeline_entries WHERE id = ?')
@@ -1157,7 +1368,7 @@ export class LocalVaultDb {
 
     const timelineRecord: StateRecord = {
       key: 'timeline',
-      value: this.readNormalizedItems('timeline'),
+      value: params.includeFullTimeline === false ? [] : this.readNormalizedItems('timeline'),
       version: nextVersion,
       updatedAt: now,
     };
@@ -1180,7 +1391,14 @@ export class LocalVaultDb {
       auditRecord = savedAudit.record;
     }
 
-    return { ok: true, timeline: timelineRecord, item: target, auditLogs: auditRecord };
+    return {
+      ok: true,
+      timeline: timelineRecord,
+      version: nextVersion,
+      updatedAt: now,
+      item: target,
+      auditLogs: auditRecord,
+    };
   }
 
   // ---------- Media Disk Vault (Large Originals + Video Streaming) ----------

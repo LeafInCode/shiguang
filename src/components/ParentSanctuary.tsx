@@ -68,15 +68,16 @@ import { QuickPhotoCaptureSheet } from './QuickPhotoCaptureSheet';
 import { TimelineSandbox } from './TimelineSandbox';
 import { PWAInstallButton } from './PWAInstallButton';
 
-const GrowthCurveSandbox = lazy(() =>
-  import('./GrowthCurveSandbox').then((m) => ({ default: m.GrowthCurveSandbox }))
-);
-const VaccineMilestoneSandbox = lazy(() =>
-  import('./VaccineMilestoneSandbox').then((m) => ({ default: m.VaccineMilestoneSandbox }))
-);
-const MonthlyKeepsakeView = lazy(() =>
-  import('./MonthlyKeepsakeView').then((m) => ({ default: m.MonthlyKeepsakeView }))
-);
+const loadGrowthCurveSandbox = () =>
+  import('./GrowthCurveSandbox').then((m) => ({ default: m.GrowthCurveSandbox }));
+const loadVaccineMilestoneSandbox = () =>
+  import('./VaccineMilestoneSandbox').then((m) => ({ default: m.VaccineMilestoneSandbox }));
+const loadMonthlyKeepsakeView = () =>
+  import('./MonthlyKeepsakeView').then((m) => ({ default: m.MonthlyKeepsakeView }));
+
+const GrowthCurveSandbox = lazy(loadGrowthCurveSandbox);
+const VaccineMilestoneSandbox = lazy(loadVaccineMilestoneSandbox);
+const MonthlyKeepsakeView = lazy(loadMonthlyKeepsakeView);
 
 type ParentTab = 'care' | 'photos' | 'growth' | 'milestones' | 'keepsake';
 type DiaperKind = '湿' | '大便' | '混合';
@@ -97,6 +98,15 @@ interface ParentSanctuaryProps {
   onStartFreshFromHome?: () => void;
   onDismissDemoHint?: () => void;
   timeline: TimelineEntry[];
+  timelinePagination?: {
+    totalCount: number;
+    monthCounts: Array<{ key: string; count: number }> | null;
+    hasMore: boolean;
+    loadingMore: boolean;
+    onLoadMore: () => void | Promise<void>;
+    onLoadMonth: (monthKey: string) => void | Promise<void>;
+    onEnsureAll: () => Promise<TimelineEntry[]>;
+  };
   careLogs: CareLogItem[];
   supplements: SupplementItem[];
   healthLogs: HealthLogItem[];
@@ -208,6 +218,33 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
   useEffect(() => {
     saveLocalState(CARD_ORDER_KEY, cardOrder);
   }, [cardOrder]);
+
+  useEffect(() => {
+    if (activeTab === 'keepsake' && props.timelinePagination?.hasMore) {
+      void props.timelinePagination.onEnsureAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, props.timelinePagination?.hasMore]);
+
+  useEffect(() => {
+    const prefetchTabs = () => {
+      void loadGrowthCurveSandbox().catch(() => {});
+      void loadVaccineMilestoneSandbox().catch(() => {});
+      void loadMonthlyKeepsakeView().catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const timer = window.setTimeout(() => {
+        w.requestIdleCallback?.(prefetchTabs, { timeout: 3000 });
+      }, 3500);
+      return () => window.clearTimeout(timer);
+    }
+    const timer = window.setTimeout(prefetchTabs, 3500);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (!props.onChangeActiveTimer) {
@@ -1623,6 +1660,12 @@ export function ParentSanctuary(props: ParentSanctuaryProps) {
       {activeTab === 'photos' && (
         <TimelineSandbox
           entries={props.timeline}
+          totalCount={props.timelinePagination?.totalCount}
+          monthCounts={props.timelinePagination?.monthCounts}
+          hasMore={props.timelinePagination?.hasMore}
+          loadingMore={props.timelinePagination?.loadingMore}
+          onLoadMore={props.timelinePagination?.onLoadMore}
+          onLoadMonth={props.timelinePagination?.onLoadMonth}
           defaultAgeDays={ageInfo.actualDays}
           birthDate={props.profile.birthDate}
           canWrite

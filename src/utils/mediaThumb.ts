@@ -226,18 +226,19 @@ export async function createVideoPosterBlob(
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
-  video.preload = 'auto';
+  video.preload = 'metadata';
   video.crossOrigin = 'anonymous';
 
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let seekAttempted = false;
       const timer = window.setTimeout(() => {
         if (!settled) {
           settled = true;
           reject(new Error('video poster timeout'));
         }
-      }, 4500);
+      }, 6000);
 
       const finish = () => {
         if (!settled) {
@@ -255,14 +256,24 @@ export async function createVideoPosterBlob(
         }
       };
 
-      video.onloadeddata = () => {
+      const trySeek = () => {
+        if (seekAttempted) return;
         if (video.duration && Number.isFinite(video.duration) && video.duration > 0.35) {
+          seekAttempted = true;
           try {
             video.currentTime = Math.min(0.4, video.duration * 0.15);
             return;
           } catch {
-            // Ignore seek failure and capture current frame
+            // Fall back to current decoded frame
           }
+        }
+      };
+
+      video.onloadedmetadata = trySeek;
+      video.onloadeddata = () => {
+        if (!seekAttempted && video.duration && Number.isFinite(video.duration) && video.duration > 0.35) {
+          trySeek();
+          return;
         }
         finish();
       };

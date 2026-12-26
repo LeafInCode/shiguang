@@ -26,7 +26,9 @@ import {
 } from './data/sandboxSeed';
 import { DEFAULT_SOLIDS, SolidFoodItem } from './data/solidsData';
 import {
+  compareTimelineEntriesDesc,
   computeBabyAgeTag,
+  formatMonthKey,
   formatMonthLabel,
   getTodayLocalStr,
   nowHHMM,
@@ -41,11 +43,14 @@ import {
 import {
   LanSessionRole,
   ServerStats,
+  TimelineCursor,
+  TimelineMonthCount,
   deleteServerItem,
   extractServerMediaId,
   fetchMediaRange,
   fetchServerState,
   fetchServerVersions,
+  fetchTimelinePage,
   isServerMediaRef,
   loginWithPasscode,
   logoutLanSession,
@@ -63,22 +68,38 @@ import {
   parseJpegExifTimestamp,
   parseMp4CreationTimestampFromReader,
 } from './utils/mediaMetadata';
-import { createImageThumbnailBlob, createVideoPosterBlob } from './utils/mediaThumb';
+import { createVideoPosterBlob, prepareImageInBackground } from './utils/mediaThumb';
 import { computeFastFileHashFromParts, computeImageDHash } from './utils/vaultCrypto';
 import { loadLocalState, saveLocalState } from './utils/storage';
 import { LanConnectionState } from './components/LanServerPanel';
 
-const ParentSanctuary = lazy(() =>
-  import('./components/ParentSanctuary').then((m) => ({ default: m.ParentSanctuary }))
-);
-const ElderGalleryView = lazy(() =>
-  import('./components/ElderGalleryView').then((m) => ({ default: m.ElderGalleryView }))
-);
-const AdminConsoleView = lazy(() =>
-  import('./components/AdminConsoleView').then((m) => ({ default: m.AdminConsoleView }))
-);
+import { ParentSanctuary } from './components/ParentSanctuary';
+
+const loadElderGalleryView = () =>
+  import('./components/ElderGalleryView').then((m) => ({ default: m.ElderGalleryView }));
+const loadAdminConsoleView = () =>
+  import('./components/AdminConsoleView').then((m) => ({ default: m.AdminConsoleView }));
+
+const ElderGalleryView = lazy(loadElderGalleryView);
+const AdminConsoleView = lazy(loadAdminConsoleView);
 
 type AppMode = 'parent' | 'elder' | 'admin';
+
+const TIMELINE_PAGE_SIZE = 60;
+const NON_TIMELINE_KEYS = [
+  'profile',
+  'careLogs',
+  'supplements',
+  'healthLogs',
+  'growthRecords',
+  'vaccines',
+  'milestones',
+  'solids',
+  'trashItems',
+  'auditLogs',
+  'tombstones',
+  'activeTimer',
+];
 
 const STORAGE_KEYS = {
   theme: 'shiguang:theme',
@@ -216,6 +237,7 @@ export default function App() {
   const [lanStats, setLanStats] = useState<ServerStats | null>(null);
   const [lanLastSyncedAt, setLanLastSyncedAt] = useState('');
   const [lanBusy, setLanBusy] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [lanMessage, setLanMessage] = useState('');
   const [lanHydrated, setLanHydrated] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
@@ -223,15 +245,32 @@ export default function App() {
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<{ seq: number; message: string } | null>(
     null
   );
+  // Timeline pagination state (safe progressive loading for large archives)
+  const [timelineTotalCount, setTimelineTotalCount] = useState<number | null>(null);
+  const [timelineMonthCounts, setTimelineMonthCounts] = useState<TimelineMonthCount[] | null>(
+    null
+  );
+  const [timelineHasMore, setTimelineHasMore] = useState(false);
+  const [timelineLoadingMore, setTimelineLoadingMore] = useState(false);
+  const timelineFullyLoadedRef = useRef(true);
+  const timelineNextCursorRef = useRef<TimelineCursor | null>(null);
+  const timelineNextOffsetRef = useRef(0);
+  const timelineLoadedMonthsRef = useRef<Set<string>>(new Set());
+  const timelineLoadingMoreRef = useRef(false);
+  const timelineFullLoadPromiseRef = useRef<Promise<TimelineEntry[]> | null>(null);
   const versionsRef = useRef<Record<string, number>>({});
-  const lastPushedJsonRef = useRef<Record<string, string>>({});
   const lastPushedValRef = useRef<Record<string, unknown>>({});
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
   const lastPersistedRef = useRef<Record<string, unknown> | null>(null);
   const pendingLocalWritesRef = useRef<Map<string, unknown>>(new Map());
   const applyingRemoteRef = useRef(false);
   const silentSyncInFlightRef = useRef(false);
   const flushInFlightRef = useRef(false);
   const flushQueuedRef = useRef(false);
+  const timelineRef = useRef<TimelineEntry[]>(timeline);
+  timelineRef.current = timeline;
+  const lanBusyRef = useRef(lanBusy);
+  lanBusyRef.current = lanBusy;
 
   function applySessionRole(nextRole: LanSessionRole | null | undefined) {
     if (nextRole === 'elder') {
@@ -403,10 +442,9 @@ export default function App() {
     const setIf = <T,>(key: string, setter: (v: T) => void) => {
       const rec = collections[key];
       if (!rec) return;
-      const json = JSON.stringify(rec.value);
       versionsRef.current[key] = rec.version;
-      lastPushedJsonRef.current[key] = json;
       lastPushedValRef.current[key] = rec.value;
+      dirtyKeysRef.current.delete(key);
       setter(rec.value as T);
     };
     setIf<BabyProfile>('profile', setProfile);
@@ -424,10 +462,9 @@ export default function App() {
     if (collections.activeTimer) {
       const rec = collections.activeTimer;
       const normalized = normalizeActiveTimer(rec.value);
-      const json = JSON.stringify(normalized);
       versionsRef.current.activeTimer = rec.version;
-      lastPushedJsonRef.current.activeTimer = json;
       lastPushedValRef.current.activeTimer = normalized;
+      dirtyKeysRef.current.delete('activeTimer');
       setActiveTimer(normalized);
     }
     setRemoteApplySeq((seq) => seq + 1);
@@ -451,42 +488,143 @@ export default function App() {
     };
   }
 
+  function adjustTimelineMetaForDelta(delta: number, dateStr?: string) {
+    if (timelineTotalCount !== null) {
+      setTimelineTotalCount((prev) => (prev === null ? null : Math.max(0, prev + delta)));
+    }
+    const monthKey = dateStr ? formatMonthKey(dateStr) : '';
+    if (monthKey && timelineMonthCounts !== null) {
+      setTimelineMonthCounts((prev) => {
+        if (prev === null) return null;
+        const idx = prev.findIndex((m) => m.key === monthKey);
+        if (idx === -1) {
+          if (delta <= 0) return prev;
+          return [...prev, { key: monthKey, count: delta }].sort((a, b) =>
+            b.key.localeCompare(a.key)
+          );
+        }
+        const nextCount = prev[idx].count + delta;
+        if (nextCount <= 0) return prev.filter((_, i) => i !== idx);
+        return prev.map((m, i) => (i === idx ? { ...m, count: nextCount } : m));
+      });
+    }
+  }
+
+  function resetTimelinePaginationFull() {
+    timelineFullyLoadedRef.current = true;
+    timelineNextCursorRef.current = null;
+    timelineNextOffsetRef.current = 0;
+    timelineLoadedMonthsRef.current.clear();
+    setTimelineHasMore(false);
+    setTimelineTotalCount(null);
+    setTimelineMonthCounts(null);
+  }
+
+  function mergeTimelinePageItems(
+    existing: TimelineEntry[],
+    incoming: TimelineEntry[],
+    deletedIds?: Set<string>
+  ): TimelineEntry[] {
+    const map = new Map<string, TimelineEntry>();
+    for (const item of existing) {
+      if (item?.id && !deletedIds?.has(item.id)) map.set(item.id, item);
+    }
+    for (const item of incoming) {
+      if (item?.id && !deletedIds?.has(item.id)) map.set(item.id, item);
+    }
+    return Array.from(map.values()).sort(compareTimelineEntriesDesc);
+  }
+
   async function pullAllFromServer(seedMissing = false) {
     setLanBusy(true);
     setLanMessage('');
     try {
-      const res = await fetchServerState();
-      if (!res.ok) {
-        if (res.authRequired) {
-          setLanStatus('auth-required');
-          setLanHydrated(false);
-        } else {
-          setLanStatus('offline');
-          setLanHydrated(false);
+      const preliminaryPending = loadLocalState<string[]>(STORAGE_KEYS.pendingOfflineKeys, []);
+      const hasPendingTimeline = preliminaryPending.includes('timeline');
+
+      let collectionsMap: Record<string, { value: unknown; version: number }> = {};
+      let stats: ServerStats;
+      let role: LanSessionRole;
+
+      if (hasPendingTimeline) {
+        // Offline pending edits to timeline require full fetch for lossless 3-way merge
+        const res = await fetchServerState();
+        if (!res.ok) {
+          if (res.authRequired) {
+            setLanStatus('auth-required');
+            setLanHydrated(false);
+          } else {
+            setLanStatus('offline');
+            setLanHydrated(false);
+          }
+          return;
         }
-        return;
+        collectionsMap = { ...res.collections };
+        stats = res.stats;
+        role = res.role;
+        resetTimelinePaginationFull();
+      } else {
+        // Fast paginated startup: pull small collections + first page of timeline in parallel
+        const [stateRes, pageRes] = await Promise.all([
+          fetchServerState(NON_TIMELINE_KEYS),
+          fetchTimelinePage<TimelineEntry>({
+            limit: TIMELINE_PAGE_SIZE,
+            offset: 0,
+            includeMonths: true,
+          }),
+        ]);
+        if (!stateRes.ok || !pageRes.ok) {
+          const authRequired =
+            (!stateRes.ok && stateRes.authRequired) || (!pageRes.ok && pageRes.authRequired);
+          if (authRequired) {
+            setLanStatus('auth-required');
+            setLanHydrated(false);
+          } else {
+            setLanStatus('offline');
+            setLanHydrated(false);
+          }
+          return;
+        }
+        collectionsMap = { ...stateRes.collections };
+        stats = stateRes.stats;
+        role = stateRes.role;
+        timelineLoadedMonthsRef.current.clear();
+
+        if (pageRes.exists || pageRes.total > 0 || pageRes.version > 0) {
+          collectionsMap.timeline = {
+            value: pageRes.items,
+            version: pageRes.version,
+          };
+          timelineFullyLoadedRef.current = !pageRes.hasMore;
+          timelineNextCursorRef.current = pageRes.nextCursor;
+          timelineNextOffsetRef.current = pageRes.nextOffset;
+          setTimelineHasMore(pageRes.hasMore);
+          setTimelineTotalCount(pageRes.total);
+          setTimelineMonthCounts(pageRes.months ?? null);
+        } else {
+          resetTimelinePaginationFull();
+        }
       }
-      setLanStats(res.stats);
-      applySessionRole(res.role);
-      const isElderSession = res.role === 'elder';
-      const pendingKeys = isElderSession
-        ? []
-        : loadLocalState<string[]>(STORAGE_KEYS.pendingOfflineKeys, []);
+
+      setLanStats(stats);
+      applySessionRole(role);
+      const isElderSession = role === 'elder';
+      const pendingKeys = isElderSession ? [] : preliminaryPending;
       const pendingSet = new Set(pendingKeys);
       const localMapSnapshot = getLocalSyncMap();
-      const keys = Object.keys(res.collections);
+      const keys = Object.keys(collectionsMap);
       let mergedOfflineCount = 0;
 
       if (keys.length > 0) {
         const resolvedCollections: Record<string, { value: unknown; version: number }> = {
-          ...res.collections,
+          ...collectionsMap,
         };
-        const remoteTombstones = Array.isArray(res.collections.tombstones?.value)
-          ? (res.collections.tombstones.value as DeletionTombstone[])
+        const remoteTombstones = Array.isArray(collectionsMap.tombstones?.value)
+          ? (collectionsMap.tombstones.value as DeletionTombstone[])
           : [];
         const deletedIds = getDeletedIdSet(remoteTombstones);
         for (const key of pendingSet) {
-          const remoteRec = res.collections[key];
+          const remoteRec = collectionsMap[key];
           if (!remoteRec) continue;
           const localVal = localMapSnapshot[key];
           if (Array.isArray(localVal) && Array.isArray(remoteRec.value)) {
@@ -533,12 +671,15 @@ export default function App() {
 
       if (!isElderSession) {
         for (const [k, v] of Object.entries(localMapSnapshot)) {
-          if (!res.collections[k] && (seedMissing || pendingSet.has(k))) {
+          if (!collectionsMap[k] && (seedMissing || pendingSet.has(k))) {
             const pushed = await pushCollection(k, v, undefined, true);
             if (pushed.status === 'ok') {
               versionsRef.current[k] = pushed.record.version;
-              lastPushedJsonRef.current[k] = JSON.stringify(v);
               lastPushedValRef.current[k] = v;
+              dirtyKeysRef.current.delete(k);
+              if (k === 'timeline') {
+                resetTimelinePaginationFull();
+              }
               if (pendingSet.has(k)) mergedOfflineCount += 1;
             }
           }
@@ -552,11 +693,6 @@ export default function App() {
       setLanStatus('connected');
       setLanHydrated(true);
       setLanLastSyncedAt(nowTimeStr());
-      const latestHealth = await probeLanServer();
-      if (latestHealth.available) {
-        setLanElderPasscodeEnabled(latestHealth.elderPasscodeEnabled);
-        if (latestHealth.stats) setLanStats(latestHealth.stats);
-      }
       setLanMessage(
         isElderSession
           ? '已通过长辈只读口令连接（仅看相册、送红心与暖心留言）。'
@@ -569,6 +705,162 @@ export default function App() {
     } finally {
       setLanBusy(false);
     }
+  }
+
+  async function loadMoreTimeline() {
+    if (
+      lanStatus !== 'connected' ||
+      !lanHydrated ||
+      timelineFullyLoadedRef.current ||
+      timelineLoadingMoreRef.current
+    ) {
+      return;
+    }
+    timelineLoadingMoreRef.current = true;
+    setTimelineLoadingMore(true);
+    try {
+      const res = await fetchTimelinePage<TimelineEntry>({
+        limit: TIMELINE_PAGE_SIZE,
+        before: timelineNextCursorRef.current,
+        offset: timelineNextCursorRef.current ? undefined : timelineNextOffsetRef.current,
+      });
+      if (!res.ok) {
+        if (res.authRequired) {
+          setLanStatus('auth-required');
+          setLanHydrated(false);
+        }
+        return;
+      }
+      const deletedIds = getDeletedIdSet();
+      const merged = mergeTimelinePageItems(timelineRef.current, res.items, deletedIds);
+      timelineNextCursorRef.current = res.nextCursor;
+      timelineNextOffsetRef.current = res.nextOffset;
+      timelineFullyLoadedRef.current = !res.hasMore;
+      setTimelineHasMore(res.hasMore);
+      setTimelineTotalCount(res.total);
+
+      if (!dirtyKeysRef.current.has('timeline')) {
+        applyingRemoteRef.current = true;
+        versionsRef.current.timeline = Math.max(versionsRef.current.timeline ?? 0, res.version);
+        lastPushedValRef.current.timeline = merged;
+        setTimeline(merged);
+        setRemoteApplySeq((seq) => seq + 1);
+      } else {
+        setTimeline(merged);
+      }
+    } finally {
+      timelineLoadingMoreRef.current = false;
+      setTimelineLoadingMore(false);
+    }
+  }
+
+  async function loadTimelineMonth(monthKey: string) {
+    if (
+      !/^\d{4}-\d{2}$/.test(monthKey) ||
+      lanStatus !== 'connected' ||
+      !lanHydrated ||
+      timelineFullyLoadedRef.current ||
+      timelineLoadedMonthsRef.current.has(monthKey)
+    ) {
+      return;
+    }
+    setTimelineLoadingMore(true);
+    try {
+      let before: TimelineCursor | null = null;
+      let offset = 0;
+      const collected: TimelineEntry[] = [];
+      let latestVersion = versionsRef.current.timeline ?? 0;
+
+      for (let pageIdx = 0; pageIdx < 30; pageIdx++) {
+        const res: Awaited<ReturnType<typeof fetchTimelinePage<TimelineEntry>>> =
+          await fetchTimelinePage<TimelineEntry>({
+            limit: 100,
+            month: monthKey,
+            before,
+            offset: before ? undefined : offset,
+          });
+        if (!res.ok) {
+          if (res.authRequired) {
+            setLanStatus('auth-required');
+            setLanHydrated(false);
+          }
+          return;
+        }
+        latestVersion = Math.max(latestVersion, res.version);
+        collected.push(...res.items);
+        if (!res.hasMore) break;
+        before = res.nextCursor;
+        offset = res.nextOffset;
+        if (!before && offset === 0) break;
+      }
+
+      timelineLoadedMonthsRef.current.add(monthKey);
+      if (collected.length > 0) {
+        const deletedIds = getDeletedIdSet();
+        const merged = mergeTimelinePageItems(timelineRef.current, collected, deletedIds);
+        if (!dirtyKeysRef.current.has('timeline')) {
+          applyingRemoteRef.current = true;
+          versionsRef.current.timeline = latestVersion;
+          lastPushedValRef.current.timeline = merged;
+          setTimeline(merged);
+          setRemoteApplySeq((seq) => seq + 1);
+        } else {
+          setTimeline(merged);
+        }
+      }
+    } finally {
+      setTimelineLoadingMore(false);
+    }
+  }
+
+  async function ensureFullTimelineLoaded(): Promise<TimelineEntry[]> {
+    if (lanStatus !== 'connected' || !lanHydrated || timelineFullyLoadedRef.current) {
+      return timelineRef.current;
+    }
+    if (timelineFullLoadPromiseRef.current) {
+      return timelineFullLoadPromiseRef.current;
+    }
+    const promise = (async () => {
+      setTimelineLoadingMore(true);
+      try {
+        const res = await fetchServerState(['timeline']);
+        if (!res.ok || !res.collections.timeline) {
+          return timelineRef.current;
+        }
+        const remoteVal = Array.isArray(res.collections.timeline.value)
+          ? (res.collections.timeline.value as TimelineEntry[])
+          : [];
+        const remoteVer = res.collections.timeline.version;
+        const deletedIds = getDeletedIdSet();
+        const isDirty = lanRole === 'admin' && dirtyKeysRef.current.has('timeline');
+        const nextList = isDirty
+          ? mergeTimelinePageItems(remoteVal, timelineRef.current, deletedIds)
+          : remoteVal;
+
+        timelineFullyLoadedRef.current = true;
+        timelineNextCursorRef.current = null;
+        timelineNextOffsetRef.current = nextList.length;
+        setTimelineHasMore(false);
+        setTimelineTotalCount(nextList.length);
+
+        if (!isDirty) {
+          applyingRemoteRef.current = true;
+          versionsRef.current.timeline = remoteVer;
+          lastPushedValRef.current.timeline = nextList;
+          setTimeline(nextList);
+          setRemoteApplySeq((seq) => seq + 1);
+        } else {
+          versionsRef.current.timeline = remoteVer;
+          setTimeline(nextList);
+        }
+        return nextList;
+      } finally {
+        setTimelineLoadingMore(false);
+        timelineFullLoadPromiseRef.current = null;
+      }
+    })();
+    timelineFullLoadPromiseRef.current = promise;
+    return promise;
   }
 
   async function silentPullLatest() {
@@ -593,15 +885,10 @@ export default function App() {
       }
       setLanStats(verRes.stats);
 
-      const localMap = getLocalSyncMap();
       const changedKeys: string[] = [];
       for (const [k, remoteVer] of Object.entries(verRes.versions)) {
         if (versionsRef.current[k] === remoteVer) continue;
-        const isDirtyLocally =
-          lanRole === 'admin' &&
-          !Object.is(lastPushedValRef.current[k], localMap[k]) &&
-          lastPushedJsonRef.current[k] !== undefined &&
-          lastPushedJsonRef.current[k] !== JSON.stringify(localMap[k]);
+        const isDirtyLocally = lanRole === 'admin' && dirtyKeysRef.current.has(k);
         if (!isDirtyLocally) {
           changedKeys.push(k);
         }
@@ -609,23 +896,68 @@ export default function App() {
 
       if (changedKeys.length === 0) return;
 
-      const res = await fetchServerState(changedKeys);
-      if (!res.ok) {
-        if (res.authRequired) {
+      const needsPartialTimelineHead =
+        changedKeys.includes('timeline') && !timelineFullyLoadedRef.current;
+      const stateKeys = needsPartialTimelineHead
+        ? changedKeys.filter((k) => k !== 'timeline')
+        : changedKeys;
+
+      const updatedCollections: Record<string, { value: unknown; version: number }> = {};
+      let hasUpdates = false;
+      let latestStats = verRes.stats;
+
+      const [stateRes, pageRes] = await Promise.all([
+        stateKeys.length > 0 ? fetchServerState(stateKeys) : Promise.resolve(null),
+        needsPartialTimelineHead
+          ? fetchTimelinePage<TimelineEntry>({
+              limit: TIMELINE_PAGE_SIZE,
+              offset: 0,
+              includeMonths: true,
+            })
+          : Promise.resolve(null),
+      ]);
+
+      if (stateRes && !stateRes.ok) {
+        if (stateRes.authRequired) {
+          setLanStatus('auth-required');
+          setLanHydrated(false);
+        }
+        return;
+      }
+      if (pageRes && !pageRes.ok) {
+        if (pageRes.authRequired) {
           setLanStatus('auth-required');
           setLanHydrated(false);
         }
         return;
       }
 
-      const updatedCollections: Record<string, { value: unknown; version: number }> = {};
-      let hasUpdates = false;
-      for (const [k, rec] of Object.entries(res.collections)) {
-        if (versionsRef.current[k] !== rec.version) {
-          updatedCollections[k] = rec;
-          hasUpdates = true;
+      if (stateRes && stateRes.ok) {
+        latestStats = stateRes.stats;
+        for (const [k, rec] of Object.entries(stateRes.collections)) {
+          if (versionsRef.current[k] !== rec.version) {
+            updatedCollections[k] = rec;
+            hasUpdates = true;
+          }
         }
       }
+
+      if (pageRes && pageRes.ok && versionsRef.current.timeline !== pageRes.version) {
+        const remoteTombstones = Array.isArray(updatedCollections.tombstones?.value)
+          ? (updatedCollections.tombstones.value as DeletionTombstone[])
+          : [];
+        const deletedIds = getDeletedIdSet(remoteTombstones);
+        const merged = mergeTimelinePageItems(timelineRef.current, pageRes.items, deletedIds);
+        updatedCollections.timeline = { value: merged, version: pageRes.version };
+        setTimelineTotalCount(pageRes.total);
+        setTimelineMonthCounts(pageRes.months ?? null);
+        setTimelineHasMore(pageRes.hasMore || merged.length < pageRes.total);
+        if (!pageRes.hasMore && merged.length >= pageRes.total) {
+          timelineFullyLoadedRef.current = true;
+        }
+        hasUpdates = true;
+      }
+
       if (hasUpdates) {
         applyRemoteCollections(updatedCollections);
         setLanLastSyncedAt(nowTimeStr());
@@ -646,7 +978,7 @@ export default function App() {
           }));
         }
       }
-      setLanStats(res.stats);
+      setLanStats(latestStats);
     } finally {
       silentSyncInFlightRef.current = false;
     }
@@ -708,17 +1040,19 @@ export default function App() {
     force = false,
     keepalive = false
   ): Promise<'ok' | 'auth-required' | 'forbidden' | 'offline'> {
-    if (!force && !keepalive && (key === 'timeline' || key === 'careLogs')) {
+    if (!force && (key === 'timeline' || key === 'careLogs')) {
       const delta = detectSingleArrayDelta(lastPushedValRef.current[key], value);
       if (delta) {
         const deltaRes =
           delta.op === 'upsert'
-            ? await upsertServerItem(key, delta.item, versionsRef.current[key], false)
-            : await deleteServerItem(key, delta.id, versionsRef.current[key], false);
+            ? await upsertServerItem(key, delta.item, versionsRef.current[key], false, keepalive)
+            : await deleteServerItem(key, delta.id, versionsRef.current[key], false, keepalive);
         if (deltaRes.status === 'ok') {
           versionsRef.current[key] = deltaRes.version;
-          lastPushedJsonRef.current[key] = JSON.stringify(value);
           lastPushedValRef.current[key] = value;
+          if (Object.is(syncContextRef.current.localMap[key], value)) {
+            dirtyKeysRef.current.delete(key);
+          }
           return 'ok';
         }
         if (deltaRes.status === 'auth-required') return 'auth-required';
@@ -728,11 +1062,78 @@ export default function App() {
       }
     }
 
+    // CRITICAL zero-data-loss guard: never send a full PUT /api/state/timeline while only a page is loaded!
+    if (key === 'timeline' && !timelineFullyLoadedRef.current) {
+      const prevArr = Array.isArray(lastPushedValRef.current.timeline)
+        ? (lastPushedValRef.current.timeline as TimelineEntry[])
+        : [];
+      const nextArr = Array.isArray(value) ? (value as TimelineEntry[]) : [];
+      const prevMap = new Map<string, TimelineEntry>();
+      for (const x of prevArr) prevMap.set(x.id, x);
+      const nextMap = new Map<string, TimelineEntry>();
+      for (const x of nextArr) nextMap.set(x.id, x);
+
+      let latestVer = versionsRef.current.timeline;
+      let hitConflict = false;
+      for (const [id, nextItem] of nextMap) {
+        const prevItem = prevMap.get(id);
+        if (
+          !prevItem ||
+          (!Object.is(prevItem, nextItem) && JSON.stringify(prevItem) !== JSON.stringify(nextItem))
+        ) {
+          const r = await upsertServerItem(
+            'timeline',
+            nextItem as unknown as { id: string } & Record<string, unknown>,
+            latestVer,
+            force,
+            keepalive
+          );
+          if (r.status === 'ok') {
+            latestVer = r.version;
+          } else if (r.status === 'conflict') {
+            hitConflict = true;
+            break;
+          } else {
+            return r.status;
+          }
+        }
+      }
+      if (!hitConflict) {
+        for (const id of prevMap.keys()) {
+          if (!nextMap.has(id)) {
+            const r = await deleteServerItem('timeline', id, latestVer, force, keepalive);
+            if (r.status === 'ok') {
+              latestVer = r.version;
+            } else if (r.status === 'conflict') {
+              hitConflict = true;
+              break;
+            } else {
+              return r.status;
+            }
+          }
+        }
+      }
+      if (!hitConflict) {
+        if (typeof latestVer === 'number') versionsRef.current.timeline = latestVer;
+        lastPushedValRef.current.timeline = value;
+        if (Object.is(syncContextRef.current.localMap.timeline, value)) {
+          dirtyKeysRef.current.delete('timeline');
+        }
+        return 'ok';
+      }
+      // Conflict encountered while partially loaded: load full timeline from server before merging
+      const fullMerged = await ensureFullTimelineLoaded();
+      if (!timelineFullyLoadedRef.current) return 'offline';
+      value = fullMerged;
+    }
+
     const result = await pushCollection(key, value, versionsRef.current[key], force, keepalive);
     if (result.status === 'ok') {
       versionsRef.current[key] = result.record.version;
-      lastPushedJsonRef.current[key] = JSON.stringify(value);
       lastPushedValRef.current[key] = value;
+      if (Object.is(syncContextRef.current.localMap[key], value)) {
+        dirtyKeysRef.current.delete(key);
+      }
       return 'ok';
     }
     if (result.status === 'conflict') {
@@ -742,8 +1143,8 @@ export default function App() {
         const retry = await pushCollection(key, merged, result.latest.version, false, keepalive);
         if (retry.status === 'ok') {
           versionsRef.current[key] = retry.record.version;
-          lastPushedJsonRef.current[key] = JSON.stringify(merged);
           lastPushedValRef.current[key] = merged;
+          dirtyKeysRef.current.delete(key);
           applyRemoteCollections({ [key]: { value: merged, version: retry.record.version } });
           return 'ok';
         }
@@ -761,7 +1162,13 @@ export default function App() {
     setLanBusy(true);
     setLanMessage('');
     try {
+      const fullTimeline = !timelineFullyLoadedRef.current
+        ? await ensureFullTimelineLoaded()
+        : null;
       const localMap = getLocalSyncMap();
+      if (fullTimeline) {
+        localMap.timeline = fullTimeline;
+      }
       let updatedCount = 0;
       for (const [key, value] of Object.entries(localMap)) {
         const outcome = await pushWithConflictRetry(key, value, force);
@@ -810,12 +1217,11 @@ export default function App() {
     if (status !== 'connected' || !hydrated || role !== 'admin') return;
 
     const dirtyEntries = Object.entries(localMap).filter(([k, v]) => {
-      if (Object.is(lastPushedValRef.current[k], v)) return false;
-      if (lastPushedJsonRef.current[k] === JSON.stringify(v)) {
-        lastPushedValRef.current[k] = v;
+      if (Object.is(lastPushedValRef.current[k], v)) {
+        dirtyKeysRef.current.delete(k);
         return false;
       }
-      return true;
+      return dirtyKeysRef.current.has(k);
     });
     if (dirtyEntries.length === 0) return;
 
@@ -897,6 +1303,26 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Warm secondary view chunks during browser idle time so mode switches feel instant
+  useEffect(() => {
+    const prefetch = () => {
+      void loadElderGalleryView().catch(() => {});
+      void loadAdminConsoleView().catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const timer = window.setTimeout(() => {
+        w.requestIdleCallback?.(prefetch, { timeout: 3000 });
+      }, 6000);
+      return () => window.clearTimeout(timer);
+    }
+    const timer = window.setTimeout(prefetch, 6000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   // Clear post-commit remote apply guard once React finishes applying remote state
   useEffect(() => {
     applyingRemoteRef.current = false;
@@ -924,20 +1350,19 @@ export default function App() {
           op
         ) {
           const currentLocal = syncContextRef.current.localMap[key];
-          const isDirtyLocally =
-            lanRole === 'admin' &&
-            !Object.is(lastPushedValRef.current[key], currentLocal) &&
-            lastPushedJsonRef.current[key] !== undefined &&
-            lastPushedJsonRef.current[key] !== JSON.stringify(currentLocal);
+          const isDirtyLocally = lanRole === 'admin' && dirtyKeysRef.current.has(key);
 
           if (!isDirtyLocally && Array.isArray(currentLocal)) {
             if (op === 'upsert' && item && typeof item.id === 'string') {
-              const typedItem = item as { id: string };
+              const typedItem = item as { id: string; date?: string };
               const prevArr = currentLocal as Array<{ id: string }>;
               const exists = prevArr.some((x) => x.id === typedItem.id);
               const nextArr = exists
                 ? prevArr.map((x) => (x.id === typedItem.id ? typedItem : x))
                 : [typedItem, ...prevArr];
+              if (key === 'timeline' && !exists) {
+                adjustTimelineMetaForDelta(1, typedItem.date);
+              }
               applyRemoteCollections({ [key]: { value: nextArr, version } });
               setLanLastSyncedAt(nowTimeStr());
               setRemoteSyncNotice((prev) => ({
@@ -947,8 +1372,12 @@ export default function App() {
               return;
             }
             if (op === 'delete' && itemId) {
-              const prevArr = currentLocal as Array<{ id: string }>;
+              const prevArr = currentLocal as Array<{ id: string; date?: string }>;
+              const removedItem = prevArr.find((x) => x.id === itemId);
               const nextArr = prevArr.filter((x) => x.id !== itemId);
+              if (key === 'timeline' && removedItem) {
+                adjustTimelineMetaForDelta(-1, removedItem.date);
+              }
               applyRemoteCollections({ [key]: { value: nextArr, version } });
               setLanLastSyncedAt(nowTimeStr());
               setRemoteSyncNotice((prev) => ({
@@ -1052,7 +1481,12 @@ export default function App() {
       if (!Object.is(lastPersistedRef.current[k], val)) {
         lastPersistedRef.current[k] = val;
         pendingLocalWritesRef.current.set(storageKey, val);
-        if (syncable) changedOfflineKeys.push(k);
+        if (syncable) {
+          changedOfflineKeys.push(k);
+          if (!applyingRemoteRef.current && !Object.is(lastPushedValRef.current[k], val)) {
+            dirtyKeysRef.current.add(k);
+          }
+        }
       }
     }
 
@@ -1128,99 +1562,146 @@ export default function App() {
       (e.imageUrl && (e.imageUrl.startsWith('data:image/') || e.imageUrl.startsWith('data:video/')))
   ).length;
 
-  // Idle 1-by-1 background thumbnail & perceptual hash backfill for existing server photos & videos
+  // Idle 1-by-1 background thumbnail & perceptual hash backfill for existing server photos & videos.
+  // Runs via a single non-restarting loop reading timelineRef.current and offloads image decode to Web Worker.
   const thumbBackfillTriedRef = useRef<Set<string>>(new Set());
+  const thumbBackfillRunningRef = useRef(false);
+  const thumbBackfillCancelledRef = useRef(true);
+  const thumbBackfillTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const active = lanStatus === 'connected' && lanHydrated && lanRole === 'admin';
+    thumbBackfillCancelledRef.current = !active;
+    return () => {
+      thumbBackfillCancelledRef.current = true;
+      if (thumbBackfillTimerRef.current !== null) {
+        window.clearTimeout(thumbBackfillTimerRef.current);
+        thumbBackfillTimerRef.current = null;
+      }
+    };
+  }, [lanStatus, lanHydrated, lanRole]);
+
   useEffect(() => {
     if (lanStatus !== 'connected' || !lanHydrated || lanRole !== 'admin') return;
-    const candidates = timeline.filter((e) => {
+    if (thumbBackfillRunningRef.current || thumbBackfillTimerRef.current !== null) return;
+
+    const hasCandidate = timelineRef.current.some((e) => {
       if (!e.imageUrl || !isServerMediaRef(e.imageUrl)) return false;
       if (thumbBackfillTriedRef.current.has(e.id)) return false;
       const isVid = e.mediaType === 'video' || e.imageUrl.startsWith('/api/media/vid_');
       return !e.thumbUrl || (!isVid && !e.pHash);
     });
-    if (candidates.length === 0) return;
+    if (!hasCandidate) return;
 
-    let cancelled = false;
     const runBackfill = async () => {
-      for (const entry of candidates) {
-        if (cancelled) break;
-        if (document.visibilityState === 'hidden') {
-          await new Promise((r) => window.setTimeout(r, 1500));
-          continue;
-        }
-        thumbBackfillTriedRef.current.add(entry.id);
-        const rawUrl = entry.imageUrl!;
-        const mediaId = extractServerMediaId(rawUrl);
-        const playUrl = resolveMediaPlayUrl(rawUrl);
-        if (!mediaId || !playUrl) continue;
-
-        try {
-          const isVideo = entry.mediaType === 'video' || rawUrl.startsWith('/api/media/vid_');
-          let nextThumbUrl = entry.thumbUrl;
-          let nextPHash = entry.pHash;
-
-          if (!nextThumbUrl) {
-            let thumbBlob: Blob | null = null;
-            if (isVideo) {
-              thumbBlob = await createVideoPosterBlob(playUrl, 720, 0.8);
-            } else {
-              const generated = await createImageThumbnailBlob(playUrl, 720, 0.82);
-              thumbBlob = generated?.blob ?? null;
-            }
-            if (cancelled || !thumbBlob) continue;
-            if (!isVideo && !nextPHash) {
-              const objUrl = URL.createObjectURL(thumbBlob);
-              try {
-                nextPHash = await computeImageDHash(objUrl);
-              } catch {
-                // Keep empty if browser cannot decode
-              } finally {
-                URL.revokeObjectURL(objUrl);
-              }
-            }
-            const res = await uploadMediaThumbToServer(mediaId, thumbBlob);
-            if (res.ok) {
-              nextThumbUrl = res.url;
-            }
-          } else if (!isVideo && !nextPHash) {
-            const thumbPlayUrl = resolveMediaPlayUrl(nextThumbUrl);
-            if (thumbPlayUrl) {
-              try {
-                nextPHash = await computeImageDHash(thumbPlayUrl);
-              } catch {
-                // Skip failed pHash computation silently
-              }
-            }
+      if (thumbBackfillRunningRef.current || thumbBackfillCancelledRef.current) return;
+      thumbBackfillRunningRef.current = true;
+      try {
+        while (!thumbBackfillCancelledRef.current) {
+          if (document.visibilityState === 'hidden' || lanBusyRef.current) {
+            await new Promise((r) => window.setTimeout(r, 2000));
+            continue;
           }
+          const entry = timelineRef.current.find((e) => {
+            if (!e.imageUrl || !isServerMediaRef(e.imageUrl)) return false;
+            if (thumbBackfillTriedRef.current.has(e.id)) return false;
+            const isVid = e.mediaType === 'video' || e.imageUrl.startsWith('/api/media/vid_');
+            return !e.thumbUrl || (!isVid && !e.pHash);
+          });
+          if (!entry) break;
 
-          if (!cancelled && (nextThumbUrl !== entry.thumbUrl || nextPHash !== entry.pHash)) {
-            setTimeline((prev) =>
-              prev.map((item) =>
-                item.id === entry.id
-                  ? {
-                      ...item,
-                      thumbUrl: item.thumbUrl || nextThumbUrl,
-                      pHash: item.pHash || nextPHash,
+          thumbBackfillTriedRef.current.add(entry.id);
+          const rawUrl = entry.imageUrl!;
+          const mediaId = extractServerMediaId(rawUrl);
+          const playUrl = resolveMediaPlayUrl(rawUrl);
+          if (!mediaId || !playUrl) continue;
+
+          try {
+            const isVideo = entry.mediaType === 'video' || rawUrl.startsWith('/api/media/vid_');
+            let nextThumbUrl = entry.thumbUrl;
+            let nextPHash = entry.pHash;
+
+            if (!nextThumbUrl) {
+              let thumbBlob: Blob | null = null;
+              if (isVideo) {
+                thumbBlob = await createVideoPosterBlob(playUrl, 720, 0.8);
+              } else {
+                const ctrl = new AbortController();
+                const timeout = window.setTimeout(() => ctrl.abort(), 20000);
+                try {
+                  const resImg = await fetch(playUrl, {
+                    signal: ctrl.signal,
+                    credentials: 'same-origin',
+                  });
+                  if (resImg.ok) {
+                    const srcBlob = await resImg.blob();
+                    const prepared = await prepareImageInBackground(srcBlob, 720, 0.82, !nextPHash);
+                    if (prepared) {
+                      thumbBlob = prepared.blob;
+                      if (!nextPHash && prepared.pHash) nextPHash = prepared.pHash;
                     }
-                  : item
-              )
-            );
+                  }
+                } finally {
+                  window.clearTimeout(timeout);
+                }
+              }
+              if (thumbBackfillCancelledRef.current || !thumbBlob) continue;
+              if (!isVideo && !nextPHash) {
+                const objUrl = URL.createObjectURL(thumbBlob);
+                try {
+                  nextPHash = await computeImageDHash(objUrl);
+                } catch {
+                  // Keep empty if browser cannot decode
+                } finally {
+                  URL.revokeObjectURL(objUrl);
+                }
+              }
+              const res = await uploadMediaThumbToServer(mediaId, thumbBlob);
+              if (res.ok) {
+                nextThumbUrl = res.url;
+              }
+            } else if (!isVideo && !nextPHash) {
+              const thumbPlayUrl = resolveMediaPlayUrl(nextThumbUrl);
+              if (thumbPlayUrl) {
+                try {
+                  nextPHash = await computeImageDHash(thumbPlayUrl);
+                } catch {
+                  // Skip failed pHash computation silently
+                }
+              }
+            }
+
+            if (
+              !thumbBackfillCancelledRef.current &&
+              (nextThumbUrl !== entry.thumbUrl || nextPHash !== entry.pHash)
+            ) {
+              setTimeline((prev) =>
+                prev.map((item) =>
+                  item.id === entry.id
+                    ? {
+                        ...item,
+                        thumbUrl: item.thumbUrl || nextThumbUrl,
+                        pHash: item.pHash || nextPHash,
+                      }
+                    : item
+                )
+              );
+            }
+          } catch {
+            // Skip failed item quietly
           }
-        } catch {
-          // Skip failed item quietly
+          await new Promise((r) => window.setTimeout(r, 800));
         }
-        await new Promise((r) => window.setTimeout(r, 350));
+      } finally {
+        thumbBackfillRunningRef.current = false;
       }
     };
 
-    const startTimer = window.setTimeout(() => {
+    thumbBackfillTimerRef.current = window.setTimeout(() => {
+      thumbBackfillTimerRef.current = null;
       void runBackfill();
-    }, 1200);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(startTimer);
-    };
-  }, [lanStatus, lanHydrated, lanRole, timeline]);
+    }, 8500);
+  }, [lanStatus, lanHydrated, lanRole, timeline.length]);
 
   async function handleCalibrateLegacyMedia() {
     if (lanStatus !== 'connected' || lanRole !== 'admin') return;
@@ -1367,7 +1848,7 @@ export default function App() {
             const isVid = payload.type.startsWith('video/') || entry.mediaType === 'video';
             const thumbBlob = isVid
               ? await createVideoPosterBlob(payload, 720, 0.82)
-              : (await createImageThumbnailBlob(payload, 720, 0.82))?.blob ?? null;
+              : (await prepareImageInBackground(payload, 720, 0.82, false))?.blob ?? null;
             const saved = await saveMediaFile(entry.id, payload, undefined, thumbBlob);
             if (saved.ref.startsWith('/api/media/')) {
               nextTimeline.push({
@@ -1449,6 +1930,7 @@ export default function App() {
 
   function handleAddTimeline(entry: TimelineEntry) {
     setTimeline((prev) => [entry, ...prev]);
+    adjustTimelineMetaForDelta(1, entry.date);
     addAudit(
       entry.mediaType === 'video' ? '新增成长视频' : '新增成长瞬影',
       `${entry.title}${entry.exifStripped ? '（已剥离 EXIF）' : ''}`
@@ -1468,6 +1950,7 @@ export default function App() {
     if (!target) return;
     recordTombstone(id);
     setTimeline((prev) => prev.filter((i) => i.id !== id));
+    adjustTimelineMetaForDelta(-1, target.date);
     setTrashItems((prev) => [
       {
         id: `trash-${Date.now()}`,
@@ -1497,13 +1980,23 @@ export default function App() {
     );
     if (lanRole === 'elder' && lanStatus === 'connected') {
       void sendElderInteractOnServer({ entryId: id, action: 'heart' }).then((res) => {
-        if (res.ok && res.timeline) {
-          const updated: Record<string, { value: unknown; version: number }> = {
-            timeline: res.timeline,
-          };
-          if (res.auditLogs) updated.auditLogs = res.auditLogs;
-          applyRemoteCollections(updated);
+        if (!res.ok) return;
+        const updated: Record<string, { value: unknown; version: number }> = {};
+        if (res.item && typeof res.version === 'number') {
+          if (res.version >= (versionsRef.current.timeline ?? 0)) {
+            const patchedItem = res.item as unknown as TimelineEntry;
+            updated.timeline = {
+              value: timelineRef.current.map((t) => (t.id === patchedItem.id ? patchedItem : t)),
+              version: res.version,
+            };
+          }
+        } else if (res.timeline && res.timeline.version >= (versionsRef.current.timeline ?? 0)) {
+          updated.timeline = res.timeline;
         }
+        if (res.auditLogs && res.auditLogs.version >= (versionsRef.current.auditLogs ?? 0)) {
+          updated.auditLogs = res.auditLogs;
+        }
+        if (Object.keys(updated).length > 0) applyRemoteCollections(updated);
       });
     }
   }
@@ -1524,13 +2017,23 @@ export default function App() {
     );
     if (lanRole === 'elder' && lanStatus === 'connected') {
       void sendElderInteractOnServer({ entryId, action: 'note', author, text }).then((res) => {
-        if (res.ok && res.timeline) {
-          const updated: Record<string, { value: unknown; version: number }> = {
-            timeline: res.timeline,
-          };
-          if (res.auditLogs) updated.auditLogs = res.auditLogs;
-          applyRemoteCollections(updated);
+        if (!res.ok) return;
+        const updated: Record<string, { value: unknown; version: number }> = {};
+        if (res.item && typeof res.version === 'number') {
+          if (res.version >= (versionsRef.current.timeline ?? 0)) {
+            const patchedItem = res.item as unknown as TimelineEntry;
+            updated.timeline = {
+              value: timelineRef.current.map((t) => (t.id === patchedItem.id ? patchedItem : t)),
+              version: res.version,
+            };
+          }
+        } else if (res.timeline && res.timeline.version >= (versionsRef.current.timeline ?? 0)) {
+          updated.timeline = res.timeline;
         }
+        if (res.auditLogs && res.auditLogs.version >= (versionsRef.current.auditLogs ?? 0)) {
+          updated.auditLogs = res.auditLogs;
+        }
+        if (Object.keys(updated).length > 0) applyRemoteCollections(updated);
       });
       return;
     }
@@ -1650,7 +2153,9 @@ export default function App() {
     const payloadId = (target.payload as { id?: string } | undefined)?.id;
     if (payloadId) clearTombstone(payloadId);
     if (target.itemType === 'timeline') {
-      setTimeline((prev) => [target.payload as TimelineEntry, ...prev]);
+      const restored = target.payload as TimelineEntry;
+      setTimeline((prev) => [restored, ...prev]);
+      adjustTimelineMetaForDelta(1, restored.date);
     } else if (target.itemType === 'care') {
       setCareLogs((prev) => [target.payload as CareLogItem, ...prev]);
     } else if (target.itemType === 'growth') {
@@ -1684,6 +2189,7 @@ export default function App() {
     setTimeline((entries) =>
       entries.some((e) => e.id === restored.id) ? entries : [restored, ...entries]
     );
+    adjustTimelineMetaForDelta(1, restored.date);
     setTrashItems((prev) => prev.filter((t) => t.id !== target.id));
     addAudit('撤销删除照片瞬影', restored.title);
   }
@@ -1777,12 +2283,15 @@ export default function App() {
     }
   }
 
-  function getVaultSnapshot() {
+  async function getVaultSnapshot() {
+    const fullTimeline = !timelineFullyLoadedRef.current
+      ? await ensureFullTimelineLoaded()
+      : timeline;
     return {
       exportedAt: new Date().toISOString(),
       schemaVersion: 3,
       profile,
-      timeline,
+      timeline: fullTimeline,
       careLogs,
       supplements,
       healthLogs,
@@ -1807,7 +2316,10 @@ export default function App() {
       solids: SolidFoodItem[];
     }>;
     if (snap.profile) setProfile(snap.profile);
-    if (Array.isArray(snap.timeline)) setTimeline(snap.timeline);
+    if (Array.isArray(snap.timeline)) {
+      resetTimelinePaginationFull();
+      setTimeline(snap.timeline);
+    }
     if (Array.isArray(snap.careLogs)) setCareLogs(snap.careLogs);
     if (Array.isArray(snap.supplements)) setSupplements(snap.supplements);
     if (Array.isArray(snap.healthLogs)) setHealthLogs(snap.healthLogs);
@@ -1818,6 +2330,7 @@ export default function App() {
   }
 
   function handleResetDemo() {
+    resetTimelinePaginationFull();
     setProfile(DEFAULT_BABY_PROFILE);
     setTimeline(SEED_TIMELINE);
     setCareLogs(SEED_CARE_LOGS);
@@ -1837,6 +2350,7 @@ export default function App() {
   }
 
   function handleStartFresh() {
+    resetTimelinePaginationFull();
     setProfile({
       nickname: '宝宝',
       fullName: '',
@@ -2001,16 +2515,22 @@ export default function App() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (authSubmitting) return;
                 setInlineAuthError('');
-                const res = await loginWithPasscode(inlinePasscode.trim());
-                if (!res.ok) {
-                  setInlineAuthError(res.error || '口令不正确');
-                  return;
+                setAuthSubmitting(true);
+                try {
+                  const res = await loginWithPasscode(inlinePasscode.trim());
+                  if (!res.ok) {
+                    setInlineAuthError(res.error || '口令不正确');
+                    return;
+                  }
+                  setInlinePasscode('');
+                  setShowInlinePasscode(false);
+                  applySessionRole(res.role);
+                  await pullAllFromServer(true);
+                } finally {
+                  setAuthSubmitting(false);
                 }
-                setInlinePasscode('');
-                setShowInlinePasscode(false);
-                applySessionRole(res.role);
-                await pullAllFromServer(true);
               }}
               className={`rounded-2xl bg-[var(--surface)] border border-[var(--border)] shadow-sm flex flex-col ${
                 isElderUnlockUI
@@ -2064,7 +2584,7 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  disabled={lanBusy}
+                  disabled={authSubmitting}
                   className={`rounded-full bg-[var(--ink)] text-[var(--canvas)] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 ${
                     isElderUnlockUI ? 'min-h-[48px] px-6 text-base' : 'px-4 py-1.5 text-xs'
                   }`}
@@ -2111,6 +2631,15 @@ export default function App() {
                 saveLocalState(STORAGE_KEYS.demoHintDismissed, true);
               }}
               timeline={timeline}
+              timelinePagination={{
+                totalCount: timelineTotalCount ?? timeline.length,
+                monthCounts: timelineMonthCounts,
+                hasMore: timelineHasMore,
+                loadingMore: timelineLoadingMore,
+                onLoadMore: loadMoreTimeline,
+                onLoadMonth: loadTimelineMonth,
+                onEnsureAll: ensureFullTimelineLoaded,
+              }}
               careLogs={careLogs}
               supplements={supplements}
               healthLogs={healthLogs}
@@ -2152,6 +2681,12 @@ export default function App() {
               growthRecords={growthRecords}
               onToggleHeart={handleToggleHeart}
               onAddFamilyNote={handleAddFamilyNote}
+              totalCount={timelineTotalCount ?? timeline.length}
+              monthCounts={timelineMonthCounts}
+              hasMore={timelineHasMore}
+              loadingMore={timelineLoadingMore}
+              onLoadMore={loadMoreTimeline}
+              onLoadMonth={loadTimelineMonth}
             />
           )}
 

@@ -121,39 +121,62 @@ export function createApiApp(db: LocalVaultDb): express.Express {
 
     const origJson = res.json.bind(res);
     res.json = ((body: unknown) => {
-      if (res.headersSent) {
+      if (res.headersSent || res.writableEnded) {
         return origJson(body);
       }
       const jsonStr = JSON.stringify(body);
-      if (Buffer.byteLength(jsonStr, 'utf8') < 1024) {
+      const rawBuf = Buffer.from(jsonStr, 'utf8');
+      if (rawBuf.length < 1024) {
         return origJson(body);
       }
-      const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 6 });
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Length', String(gz.length));
-      return res.end(gz);
+      zlib.gzip(rawBuf, { level: 6 }, (err, gz) => {
+        if (res.headersSent || res.writableEnded) return;
+        if (err) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Length', String(rawBuf.length));
+          res.end(rawBuf);
+          return;
+        }
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Length', String(gz.length));
+        res.end(gz);
+      });
+      return res;
     }) as typeof res.json;
 
     const origSendFile = res.sendFile.bind(res);
     res.sendFile = ((filePath: string, ...args: unknown[]) => {
       if (/\.(html|js|css|json|svg|webmanifest)$/i.test(filePath)) {
-        try {
-          const stat = fs.statSync(filePath);
-          if (stat.size >= 1024 && stat.size <= 8 * 1024 * 1024) {
-            const raw = fs.readFileSync(filePath);
-            const gz = zlib.gzipSync(raw, { level: 6 });
-            res.type(path.extname(filePath));
-            res.setHeader('Vary', 'Accept-Encoding');
-            res.setHeader('Content-Encoding', 'gzip');
-            res.setHeader('Content-Length', String(gz.length));
-            res.end(gz);
-            return;
-          }
-        } catch {
-          // Fall back to default express.sendFile
-        }
+        fs.promises
+          .stat(filePath)
+          .then((stat) => {
+            if (!stat.isFile() || stat.size < 1024 || stat.size > 8 * 1024 * 1024) {
+              (origSendFile as (...a: unknown[]) => unknown)(filePath, ...args);
+              return;
+            }
+            return fs.promises.readFile(filePath).then((raw) => {
+              zlib.gzip(raw, { level: 6 }, (err, gz) => {
+                if (res.headersSent || res.writableEnded) return;
+                if (err) {
+                  (origSendFile as (...a: unknown[]) => unknown)(filePath, ...args);
+                  return;
+                }
+                res.type(path.extname(filePath));
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Content-Length', String(gz.length));
+                res.end(gz);
+              });
+            });
+          })
+          .catch(() => {
+            if (!res.headersSent && !res.writableEnded) {
+              (origSendFile as (...a: unknown[]) => unknown)(filePath, ...args);
+            }
+          });
+        return;
       }
       return (origSendFile as (...a: unknown[]) => unknown)(filePath, ...args);
     }) as typeof res.sendFile;
@@ -183,6 +206,10 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     if (sseHeartbeatTimer || sseClients.size === 0) return;
     sseHeartbeatTimer = setInterval(() => {
       for (const client of sseClients) {
+        if (client.writableEnded || client.destroyed) {
+          sseClients.delete(client);
+          continue;
+        }
         try {
           client.write(': keepalive\n\n');
         } catch {
@@ -198,6 +225,24 @@ export function createApiApp(db: LocalVaultDb): express.Express {
       sseHeartbeatTimer.unref();
     }
   }
+
+  function closeAllSseClients() {
+    if (sseHeartbeatTimer) {
+      clearInterval(sseHeartbeatTimer);
+      sseHeartbeatTimer = null;
+    }
+    for (const client of sseClients) {
+      try {
+        if (!client.writableEnded && !client.destroyed) {
+          client.end();
+        }
+      } catch {
+        // Ignore stream close errors during shutdown
+      }
+    }
+    sseClients.clear();
+  }
+  app.locals.closeAllSseClients = closeAllSseClients;
 
   function broadcastStateEvent(
     key: string,
@@ -218,6 +263,10 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     const payloadObj = safeDelta ? { key, version, ...safeDelta } : { key, version };
     const payload = `event: state\ndata: ${JSON.stringify(payloadObj)}\n\n`;
     for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(payload);
       } catch {
@@ -367,9 +416,9 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const result = db.setupPasscode(passcode);
+    const result = await db.setupPasscodeAsync(passcode);
     if (!result.ok) {
       res.status(409).json({ error: result.error });
       return;
@@ -380,7 +429,7 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     res.status(201).json({ ok: true, token, role: 'admin', mediaTicket });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     if (!db.isAuthEnabled()) {
       res.json({ ok: true, token: '', role: 'admin', mediaTicket: '' });
       return;
@@ -396,7 +445,7 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     }
 
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const role = db.verifyPasscodeWithRole(passcode);
+    const role = await db.verifyPasscodeWithRoleAsync(passcode);
     if (!role) {
       const fail = db.recordLoginFailure(clientKey);
       if (fail.locked) {
@@ -419,9 +468,9 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     res.json({ ok: true, token, role, mediaTicket });
   });
 
-  app.post('/api/auth/elder-passcode', requireAuth, requireAdmin, (req, res) => {
+  app.post('/api/auth/elder-passcode', requireAuth, requireAdmin, async (req, res) => {
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const result = db.setElderPasscode(passcode);
+    const result = await db.setElderPasscodeAsync(passcode);
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
@@ -514,10 +563,24 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     const rawLimit = Number(req.query.limit);
     const rawOffset = Number(req.query.offset);
     const monthKey = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const includeMonths = req.query.includeMonths === '1' || req.query.includeMonths === 'true';
+    const beforeDate = typeof req.query.beforeDate === 'string' ? req.query.beforeDate : undefined;
+    const beforeTime = typeof req.query.beforeTime === 'string' ? req.query.beforeTime : undefined;
+    const rawBeforeSeq = req.query.beforeSeq !== undefined ? Number(req.query.beforeSeq) : NaN;
+    const beforeId = typeof req.query.beforeId === 'string' ? req.query.beforeId : undefined;
+    const before =
+      beforeDate !== undefined &&
+      beforeTime !== undefined &&
+      Number.isFinite(rawBeforeSeq) &&
+      beforeId
+        ? { date: beforeDate, time: beforeTime, seq: rawBeforeSeq, id: beforeId }
+        : undefined;
     const page = db.queryTimelinePage({
       limit: Number.isFinite(rawLimit) ? rawLimit : 60,
       offset: Number.isFinite(rawOffset) ? rawOffset : 0,
       monthKey: monthKey || undefined,
+      includeMonths,
+      before,
     });
     res.json(page);
   });
@@ -600,19 +663,31 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     }
     const author = typeof req.body?.author === 'string' ? req.body.author : undefined;
     const text = typeof req.body?.text === 'string' ? req.body.text : undefined;
-    const result = db.applyElderInteraction({ entryId, action, author, text });
+    const result = db.applyElderInteraction({
+      entryId,
+      action,
+      author,
+      text,
+      includeFullTimeline: false,
+    });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-    broadcastStateEvent('timeline', result.timeline.version, {
+    broadcastStateEvent('timeline', result.version, {
       op: 'upsert',
       item: result.item,
     });
     if (result.auditLogs) {
       broadcastStateEvent('auditLogs', result.auditLogs.version);
     }
-    res.json({ ok: true, timeline: result.timeline, auditLogs: result.auditLogs });
+    res.json({
+      ok: true,
+      item: result.item,
+      version: result.version,
+      updatedAt: result.updatedAt,
+      auditLogs: result.auditLogs,
+    });
   });
 
   // -------- Protected Media Disk Vault API --------
@@ -762,35 +837,51 @@ async function startServer() {
       }
       const rel = req.path.replace(/^\/+/, '');
       const absPath = path.resolve(distDir, rel);
-      if (!absPath.startsWith(distDir + path.sep) || !fs.existsSync(absPath)) {
+      if (!absPath.startsWith(distDir + path.sep)) {
         next();
         return;
       }
-      try {
-        const stat = fs.statSync(absPath);
-        if (!stat.isFile() || stat.size < 1024 || stat.size > 8 * 1024 * 1024) {
-          next();
-          return;
-        }
-        let cached = gzipCache.get(absPath);
-        if (!cached || cached.mtimeMs !== stat.mtimeMs) {
-          const gz = zlib.gzipSync(fs.readFileSync(absPath), { level: 6 });
-          cached = { mtimeMs: stat.mtimeMs, gz, mimeExt: path.extname(absPath) };
-          gzipCache.set(absPath, cached);
-        }
-        res.type(cached.mimeExt);
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Content-Length', String(cached.gz.length));
-        if (req.path.startsWith('/assets/')) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        }
-        res.end(req.method === 'HEAD' ? undefined : cached.gz);
-      } catch {
-        next();
-      }
+      fs.promises
+        .stat(absPath)
+        .then(async (stat) => {
+          if (!stat.isFile() || stat.size < 1024 || stat.size > 8 * 1024 * 1024) {
+            next();
+            return;
+          }
+          let cached = gzipCache.get(absPath);
+          if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+            const raw = await fs.promises.readFile(absPath);
+            const gz = await new Promise<Buffer>((resolve, reject) => {
+              zlib.gzip(raw, { level: 6 }, (err, out) => (err ? reject(err) : resolve(out)));
+            });
+            cached = { mtimeMs: stat.mtimeMs, gz, mimeExt: path.extname(absPath) };
+            gzipCache.set(absPath, cached);
+          }
+          if (res.headersSent || res.writableEnded) return;
+          res.type(cached.mimeExt);
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(cached.gz.length));
+          if (req.path.startsWith('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+          res.end(req.method === 'HEAD' ? undefined : cached.gz);
+        })
+        .catch(() => {
+          if (!res.headersSent && !res.writableEnded) next();
+        });
     });
-    app.use(express.static(distDir, { index: false }));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
@@ -801,11 +892,42 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[shiguang] Local server running on http://0.0.0.0:${PORT}`);
     console.log(`[shiguang] SQLite DB: ${db.dbPath}`);
     console.log(`[shiguang] Media dir: ${db.mediaDir}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shiguang] Received ${signal}, shutting down cleanly...`);
+    if (typeof app.locals.closeAllSseClients === 'function') {
+      (app.locals.closeAllSseClients as () => void)();
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        db.close();
+      } catch {
+        // Ignore close error on forced shutdown
+      }
+      process.exit(0);
+    }, 5000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    server.close(() => {
+      try {
+        db.close();
+      } catch {
+        // Ignore already-closed error
+      }
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 const isEntryPoint =

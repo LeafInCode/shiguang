@@ -404,6 +404,82 @@ export async function fetchServerState(keys?: string[]): Promise<
   }
 }
 
+export interface TimelineCursor {
+  date: string;
+  time: string;
+  seq: number;
+  id: string;
+}
+
+export interface TimelineMonthCount {
+  key: string;
+  count: number;
+}
+
+export interface TimelinePageResponse<T = Record<string, unknown>> {
+  items: T[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number;
+  nextCursor: TimelineCursor | null;
+  version: number;
+  exists: boolean;
+  months?: TimelineMonthCount[];
+}
+
+export async function fetchTimelinePage<T = Record<string, unknown>>(opts?: {
+  limit?: number;
+  offset?: number;
+  month?: string;
+  includeMonths?: boolean;
+  before?: TimelineCursor | null;
+}): Promise<
+  | ({ ok: true } & TimelinePageResponse<T>)
+  | { ok: false; authRequired?: boolean; offline?: boolean }
+> {
+  try {
+    const params = new URLSearchParams();
+    params.set('limit', String(opts?.limit ?? 60));
+    if (opts?.before) {
+      params.set('beforeDate', opts.before.date);
+      params.set('beforeTime', opts.before.time);
+      params.set('beforeSeq', String(opts.before.seq));
+      params.set('beforeId', opts.before.id);
+    } else if (typeof opts?.offset === 'number' && opts.offset > 0) {
+      params.set('offset', String(opts.offset));
+    }
+    if (opts?.month) params.set('month', opts.month);
+    if (opts?.includeMonths) params.set('includeMonths', '1');
+
+    const res = await fetchWithTimeout(
+      `/api/timeline/page?${params.toString()}`,
+      { method: 'GET', headers: buildAuthHeaders() },
+      6000
+    );
+    if (res.status === 401) {
+      serverAuthenticated = false;
+      return { ok: false, authRequired: true };
+    }
+    if (!res.ok) {
+      return { ok: false, offline: true };
+    }
+    const data = (await res.json()) as Partial<TimelinePageResponse<T>>;
+    return {
+      ok: true,
+      items: Array.isArray(data.items) ? data.items : [],
+      total: Number(data.total || 0),
+      hasMore: Boolean(data.hasMore),
+      nextOffset: Number(data.nextOffset || 0),
+      nextCursor: data.nextCursor ?? null,
+      version: Number(data.version || 0),
+      exists: Boolean(data.exists),
+      months: Array.isArray(data.months) ? data.months : undefined,
+    };
+  } catch {
+    return { ok: false, offline: true };
+  }
+}
+
 export interface SseStateEvent {
   key: string;
   version: number;
@@ -424,10 +500,34 @@ export function subscribeServerEvents(handlers: {
   let disposed = false;
   let activeController: AbortController | null = null;
   let reconnectTimer: number | null = null;
+  let watchdogTimer: number | null = null;
+  let lastActivityAt = 0;
+  let isConnected = false;
   let retryDelayMs = 1500;
+
+  const clearWatchdog = () => {
+    if (watchdogTimer !== null) {
+      window.clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const resetWatchdog = () => {
+    lastActivityAt = Date.now();
+    clearWatchdog();
+    // Server emits `: keepalive` every 25s; if silent for 55s, treat stream as half-open zombie and reconnect
+    watchdogTimer = window.setTimeout(() => {
+      watchdogTimer = null;
+      if (disposed || !activeController) return;
+      isConnected = false;
+      activeController.abort();
+    }, 55000);
+  };
 
   const scheduleReconnect = () => {
     if (disposed) return;
+    isConnected = false;
+    clearWatchdog();
     handlers.onConnectionChange?.(false);
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer);
@@ -437,6 +537,20 @@ export function subscribeServerEvents(handlers: {
       void connect();
     }, retryDelayMs);
     retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.6));
+  };
+
+  const forceReconnectNow = () => {
+    if (disposed) return;
+    retryDelayMs = 1500;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+    void connect();
   };
 
   const processFrame = (frame: string) => {
@@ -452,6 +566,7 @@ export function subscribeServerEvents(handlers: {
     }
     if (eventName === 'ready') {
       retryDelayMs = 1500;
+      isConnected = true;
       handlers.onConnectionChange?.(true);
       return;
     }
@@ -475,15 +590,20 @@ export function subscribeServerEvents(handlers: {
 
   const connect = async () => {
     if (disposed) return;
-    activeController = new AbortController();
+    const controller = new AbortController();
+    activeController = controller;
+    resetWatchdog();
     try {
       const res = await fetch('/api/events', {
         method: 'GET',
         headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
         credentials: 'same-origin',
-        signal: activeController.signal,
+        signal: controller.signal,
       });
+      if (activeController !== controller) return;
       if (res.status === 401) {
+        isConnected = false;
+        clearWatchdog();
         serverAuthenticated = false;
         handlers.onConnectionChange?.(false);
         handlers.onAuthRequired?.();
@@ -498,9 +618,10 @@ export function subscribeServerEvents(handlers: {
       const decoder = new TextDecoder();
       let buffer = '';
 
-      while (!disposed) {
+      while (!disposed && activeController === controller) {
         const { done, value } = await reader.read();
         if (done) break;
+        resetWatchdog();
         buffer += decoder.decode(value, { stream: true });
         let sepIdx = buffer.search(/\r?\n\r?\n/);
         while (sepIdx !== -1) {
@@ -511,20 +632,37 @@ export function subscribeServerEvents(handlers: {
           sepIdx = buffer.search(/\r?\n\r?\n/);
         }
       }
-      if (!disposed) {
+      if (!disposed && activeController === controller) {
         scheduleReconnect();
       }
     } catch {
-      if (!disposed) {
+      if (!disposed && activeController === controller) {
         scheduleReconnect();
       }
     }
   };
 
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') {
+      if (!isConnected || Date.now() - lastActivityAt > 30000) {
+        forceReconnectNow();
+      }
+    }
+  };
+  const onOnline = () => {
+    forceReconnectNow();
+  };
+
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('online', onOnline);
   void connect();
 
   return () => {
     disposed = true;
+    isConnected = false;
+    clearWatchdog();
+    document.removeEventListener('visibilitychange', onVisible);
+    window.removeEventListener('online', onOnline);
     handlers.onConnectionChange?.(false);
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer);
@@ -535,6 +673,14 @@ export function subscribeServerEvents(handlers: {
       activeController = null;
     }
   };
+}
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+function isSafeKeepaliveBody(bodyStr: string, keepalive: boolean): boolean {
+  if (!keepalive) return false;
+  // Browsers cap fetch keepalive payloads at ~64KB in UTF-8 bytes (Chinese chars are 3 bytes each!)
+  const bytes = utf8Encoder ? utf8Encoder.encode(bodyStr).byteLength : bodyStr.length * 3;
+  return bytes <= 56 * 1024;
 }
 
 export async function pushCollection(
@@ -551,13 +697,14 @@ export async function pushCollection(
   | { status: 'offline' }
 > {
   try {
+    const bodyStr = JSON.stringify({ value, baseVersion, force });
     const res = await fetchWithTimeout(
       `/api/state/${encodeURIComponent(key)}`,
       {
         method: 'PUT',
-        keepalive,
+        keepalive: isSafeKeepaliveBody(bodyStr, keepalive),
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ value, baseVersion, force }),
+        body: bodyStr,
       },
       6000
     );
@@ -586,7 +733,8 @@ export async function upsertServerItem(
   collection: 'timeline' | 'careLogs',
   item: { id: string } & Record<string, unknown>,
   baseVersion?: number,
-  force = false
+  force = false,
+  keepalive = false
 ): Promise<
   | { status: 'ok'; version: number; updatedAt: string; item: Record<string, unknown> }
   | { status: 'conflict'; latest: RemoteStateRecord }
@@ -595,12 +743,14 @@ export async function upsertServerItem(
   | { status: 'offline' }
 > {
   try {
+    const bodyStr = JSON.stringify({ item, baseVersion, force });
     const res = await fetchWithTimeout(
       `/api/items/${encodeURIComponent(collection)}/${encodeURIComponent(item.id)}`,
       {
         method: 'PUT',
+        keepalive: isSafeKeepaliveBody(bodyStr, keepalive),
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ item, baseVersion, force }),
+        body: bodyStr,
       },
       5000
     );
@@ -638,7 +788,8 @@ export async function deleteServerItem(
   collection: 'timeline' | 'careLogs',
   id: string,
   baseVersion?: number,
-  force = false
+  force = false,
+  keepalive = false
 ): Promise<
   | { status: 'ok'; deleted: boolean; version: number; updatedAt: string }
   | { status: 'conflict'; latest: RemoteStateRecord }
@@ -647,12 +798,14 @@ export async function deleteServerItem(
   | { status: 'offline' }
 > {
   try {
+    const bodyStr = JSON.stringify({ baseVersion, force });
     const res = await fetchWithTimeout(
       `/api/items/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
       {
         method: 'DELETE',
+        keepalive: isSafeKeepaliveBody(bodyStr, keepalive),
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ baseVersion, force }),
+        body: bodyStr,
       },
       5000
     );
@@ -693,6 +846,9 @@ export async function sendElderInteractOnServer(params: {
   text?: string;
 }): Promise<{
   ok: boolean;
+  item?: Record<string, unknown>;
+  version?: number;
+  updatedAt?: string;
   timeline?: RemoteStateRecord;
   auditLogs?: RemoteStateRecord;
   error?: string;
@@ -709,12 +865,22 @@ export async function sendElderInteractOnServer(params: {
     );
     const data = (await res.json()) as {
       ok?: boolean;
+      item?: Record<string, unknown>;
+      version?: number;
+      updatedAt?: string;
       timeline?: RemoteStateRecord;
       auditLogs?: RemoteStateRecord;
       error?: string;
     };
     if (!res.ok) return { ok: false, error: data.error || '发送失败' };
-    return { ok: true, timeline: data.timeline, auditLogs: data.auditLogs };
+    return {
+      ok: true,
+      item: data.item,
+      version: data.version,
+      updatedAt: data.updatedAt,
+      timeline: data.timeline,
+      auditLogs: data.auditLogs,
+    };
   } catch {
     return { ok: false, error: '无法连接家庭主机' };
   }

@@ -7,7 +7,7 @@ import {
 } from '../utils/vaultCrypto';
 
 interface EncryptionLabSectionProps {
-  getVaultSnapshot: () => unknown;
+  getVaultSnapshot: () => unknown | Promise<unknown>;
   onRestoreSnapshot: (data: unknown) => void;
   onAudit: (action: string, detail: string) => void;
 }
@@ -33,16 +33,24 @@ export function EncryptionLabSection({
     URL.revokeObjectURL(url);
   }
 
-  function handleExportOpenJson() {
-    const snapshot = getVaultSnapshot();
-    downloadBlob(
-      JSON.stringify(snapshot, null, 2),
-      `shiguang-open-export-${new Date().toISOString().slice(0, 10)}.json`,
-      'application/json;charset=utf-8'
-    );
-    setBackupStatus('已导出开放格式 JSON（不绑定本软件，可永久查阅或迁移）。');
+  async function handleExportOpenJson() {
     setBackupError('');
-    onAudit('导出开放 JSON', '用于 3-2-1 备份与跨软件迁移');
+    setBackupStatus('');
+    setBackupBusy(true);
+    try {
+      const snapshot = await getVaultSnapshot();
+      downloadBlob(
+        JSON.stringify(snapshot, null, 2),
+        `shiguang-open-export-${new Date().toISOString().slice(0, 10)}.json`,
+        'application/json;charset=utf-8'
+      );
+      setBackupStatus('已导出开放格式 JSON（不绑定本软件，可永久查阅或迁移）。');
+      onAudit('导出开放 JSON', '用于 3-2-1 备份与跨软件迁移');
+    } catch {
+      setBackupError('导出失败，请检查与家庭主机的连接。');
+    } finally {
+      setBackupBusy(false);
+    }
   }
 
   async function handleExportEncryptedVault() {
@@ -54,7 +62,7 @@ export function EncryptionLabSection({
     setBackupStatus('');
     setBackupBusy(true);
     try {
-      const snapshot = getVaultSnapshot();
+      const snapshot = await getVaultSnapshot();
       const encrypted = await exportEncryptedVault(snapshot, backupPass.trim());
       downloadBlob(
         JSON.stringify(encrypted, null, 2),

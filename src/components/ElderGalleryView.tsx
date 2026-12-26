@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Heart, Maximize2, Send } from 'lucide-react';
 import { BabyProfile, calculateAgeInfo } from '../data/domainTypes';
 import { GrowthRecord, TimelineEntry } from '../data/sandboxSeed';
@@ -18,6 +18,12 @@ interface ElderGalleryViewProps {
   growthRecords: GrowthRecord[];
   onToggleHeart: (id: string) => void;
   onAddFamilyNote: (entryId: string, author: string, text: string) => void;
+  totalCount?: number;
+  monthCounts?: Array<{ key: string; count: number }> | null;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void | Promise<void>;
+  onLoadMonth?: (monthKey: string) => void | Promise<void>;
 }
 
 export function ElderGalleryView({
@@ -26,11 +32,40 @@ export function ElderGalleryView({
   growthRecords,
   onToggleHeart,
   onAddFamilyNote,
+  totalCount,
+  monthCounts,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  onLoadMonth,
 }: ElderGalleryViewProps) {
   const [elderName, setElderName] = useState<'外婆' | '外公' | '奶奶' | '爷爷'>('外婆');
   const [monthFilter, setMonthFilter] = useState<string>('all');
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (monthFilter !== 'all' && onLoadMonth) {
+      void onLoadMonth(monthFilter);
+    }
+  }, [monthFilter, onLoadMonth]);
+
+  useEffect(() => {
+    if (!hasMore || loadingMore || !onLoadMore || monthFilter !== 'all') return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        if (obsEntries.some((item) => item.isIntersecting)) {
+          void onLoadMore();
+        }
+      },
+      { rootMargin: '800px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, onLoadMore, monthFilter, timeline.length]);
 
   const ageInfo = useMemo(() => calculateAgeInfo(profile), [profile]);
   const latestWeight = [...growthRecords]
@@ -39,14 +74,25 @@ export function ElderGalleryView({
 
   const months = useMemo(() => {
     const map = new Map<string, { key: string; label: string; count: number }>();
+    const hasServerMonths = Array.isArray(monthCounts) && monthCounts.length > 0;
+    const serverKeys = new Set<string>();
+    if (hasServerMonths) {
+      for (const m of monthCounts) {
+        serverKeys.add(m.key);
+        map.set(m.key, { key: m.key, label: formatMonthLabel(`${m.key}-01`), count: m.count });
+      }
+    }
     timeline.forEach((entry) => {
       const key = formatMonthKey(entry.date);
       const existing = map.get(key);
-      if (existing) existing.count += 1;
-      else map.set(key, { key, label: formatMonthLabel(entry.date), count: 1 });
+      if (existing) {
+        if (!serverKeys.has(key)) existing.count += 1;
+      } else {
+        map.set(key, { key, label: formatMonthLabel(entry.date), count: 1 });
+      }
     });
     return Array.from(map.values()).sort((a, b) => b.key.localeCompare(a.key));
-  }, [timeline]);
+  }, [timeline, monthCounts]);
 
   const visibleEntries = useMemo(() => {
     const filtered =
@@ -55,6 +101,8 @@ export function ElderGalleryView({
         : timeline.filter((e) => formatMonthKey(e.date) === monthFilter);
     return [...filtered].sort(compareTimelineEntriesDesc);
   }, [timeline, monthFilter]);
+
+  const displayTotalCount = Math.max(totalCount ?? timeline.length, timeline.length);
 
   function submitNote(entryId: string) {
     const text = (drafts[entryId] || '').trim();
@@ -107,7 +155,7 @@ export function ElderGalleryView({
                   : 'bg-[var(--surface-muted)] text-[var(--ink-secondary)]'
               }`}
             >
-              全部 ({timeline.length})
+              全部 ({displayTotalCount})
             </button>
             {months.map((m) => (
               <button
@@ -141,7 +189,7 @@ export function ElderGalleryView({
           const notes = entry.familyNotes ?? [];
 
           return (
-            <article className="cv-card space-y-7">
+            <article className="space-y-7">
               {entry.imageUrl &&
                 (isVideoMediaRef(entry.imageUrl, entry.mediaType) ? (
                   <div className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-black w-full">
@@ -150,6 +198,7 @@ export function ElderGalleryView({
                       thumbSrc={entry.thumbUrl}
                       alt={entry.imageAlt || entry.title}
                       mediaType="video"
+                      priority={idx < 2}
                       className="w-full h-full object-contain"
                       fallbackTitle={entry.title}
                     />
@@ -174,6 +223,7 @@ export function ElderGalleryView({
                       thumbSrc={entry.thumbUrl}
                       alt={entry.imageAlt || entry.title}
                       mediaType={entry.mediaType}
+                      priority={idx < 2}
                       className="w-full h-full object-cover"
                       fallbackTitle={entry.title}
                     />
@@ -251,6 +301,25 @@ export function ElderGalleryView({
           );
         }}
       />
+
+      {loadingMore && monthFilter !== 'all' && (
+        <p className="text-center text-base text-[var(--ink-muted)] py-4">正在翻开这个月的照片…</p>
+      )}
+
+      {hasMore && monthFilter === 'all' && (
+        <div ref={loadMoreSentinelRef} className="flex justify-center pt-4">
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={() => onLoadMore?.()}
+            className="min-h-[48px] px-8 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] text-base text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer disabled:opacity-60 tabular-nums"
+          >
+            {loadingMore
+              ? '正在加载更多照片…'
+              : `再看更多照片（已看 ${timeline.length} / ${displayTotalCount}）`}
+          </button>
+        </div>
+      )}
 
       {lightboxIdx !== null && (
         <PhotoLightbox
