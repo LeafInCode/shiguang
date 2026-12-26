@@ -714,18 +714,33 @@ export function createApiApp(db: LocalVaultDb): express.Express {
     }
   });
 
-  app.get('/api/media/:id/thumb', requireMediaRead, (req, res) => {
+  app.get('/api/media/:id/thumb', requireMediaRead, async (req, res) => {
     const id = String(req.params.id || '');
-    const found = db.getMediaThumb(id);
+    const found = await db.getMediaThumbAsync(id);
     if (!found) {
       res.status(404).json({ error: '缩略图暂未生成' });
       return;
     }
+    const etag = `"thumb-${id}-${found.sizeBytes}"`;
     res.setHeader('Content-Type', found.mime);
-    res.setHeader('Content-Length', String(found.sizeBytes));
+    res.setHeader('ETag', etag);
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    fs.createReadStream(found.filePath).pipe(res);
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('Content-Length', String(found.sizeBytes));
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    try {
+      const buf = await fs.promises.readFile(found.filePath);
+      res.end(buf);
+    } catch {
+      res.status(404).json({ error: '缩略图文件已移除' });
+    }
   });
 
   app.get('/api/media/:id', requireMediaRead, (req, res) => {

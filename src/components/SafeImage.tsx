@@ -124,6 +124,7 @@ export function SafeImage({
           src={effectiveThumb}
           alt={alt}
           loading={priority ? 'eager' : 'lazy'}
+          fetchPriority={priority ? 'high' : 'auto'}
           decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setThumbFailed(true)}
@@ -187,14 +188,23 @@ export function SafeImage({
     );
   }
 
-  // Progressive Lightbox / priority view: show crisp cached thumb immediately at 0ms, layer original on top
-  if (priority && effectiveThumb && !thumbFailed && activePrimaryUrl && activePrimaryUrl !== effectiveThumb) {
+  // Progressive Lightbox / full-size view ONLY (!compact): show crisp cached thumb immediately, layer original on top.
+  // Compact photo-wall grid tiles MUST NEVER eagerly download 10-30MB originals over the thumbnail!
+  if (
+    !compact &&
+    priority &&
+    effectiveThumb &&
+    !thumbFailed &&
+    activePrimaryUrl &&
+    activePrimaryUrl !== effectiveThumb
+  ) {
     return (
       <div className="relative w-full h-full flex items-center justify-center">
         {!fullLoaded && (
           <img
             src={effectiveThumb}
             alt={alt}
+            fetchPriority="high"
             decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setThumbFailed(true)}
@@ -227,6 +237,7 @@ export function SafeImage({
       src={displayImgUrl}
       alt={alt}
       loading={priority ? 'eager' : 'lazy'}
+      fetchPriority={priority ? 'high' : 'auto'}
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => {

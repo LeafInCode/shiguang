@@ -30,7 +30,11 @@ import {
   nowHHMM,
   offsetLocalYmd,
 } from '../utils/dateLocal';
-import { isLanConnectedAndUnlocked } from '../utils/lanSync';
+import {
+  isLanConnectedAndUnlocked,
+  isServerMediaRef,
+  uploadMediaThumbToServer,
+} from '../utils/lanSync';
 import {
   extractMediaCaptureDateTime,
   getTimestampSourceLabel,
@@ -574,6 +578,11 @@ export function TimelineSandbox({
               );
               const cleaned = await stripImageExifLocally(item.rawFile);
               const mediaRef = await saveMediaDataUrl(id, cleaned.dataUrl);
+              let thumbRef: string | undefined;
+              if (item.thumbBlob && isServerMediaRef(mediaRef)) {
+                const thumbRes = await uploadMediaThumbToServer(mediaRef, item.thumbBlob);
+                if (thumbRes.ok) thumbRef = thumbRes.url;
+              }
               onAddEntry({
                 id,
                 date: itemDate,
@@ -583,6 +592,7 @@ export function TimelineSandbox({
                 title: itemTitle,
                 note: note.trim() || '已在本地抹除定位信息，并按拍摄时间归入时间线。',
                 imageUrl: mediaRef,
+                thumbUrl: thumbRef,
                 imageAlt: itemTitle,
                 mediaType: 'image',
                 mediaMime: 'image/jpeg',
@@ -795,6 +805,7 @@ export function TimelineSandbox({
           rows={virtualGridRows}
           getRowKey={(row) => row.key}
           isStickyRow={(row) => row.kind === 'header'}
+          overscanPx={360}
           getRowHeight={(row, containerWidth, viewportWidth) => {
             if (row.kind === 'header') {
               return row.isFirstGroup ? 44 : 68;
@@ -834,7 +845,7 @@ export function TimelineSandbox({
                       alt={entry.imageAlt || entry.title}
                       mediaType={entry.mediaType}
                       compact
-                      priority={rowIndex <= 4}
+                      priority={rowIndex <= 2}
                       className="w-full h-full object-cover md:transition-transform md:duration-300 md:group-hover:scale-[1.03]"
                       fallbackTitle={entry.title}
                     />

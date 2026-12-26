@@ -591,7 +591,10 @@ export class LocalVaultDb {
   createMediaTicket(rawToken: string, now = Date.now()): string {
     if (!rawToken) return '';
     const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-    const exp = now + MEDIA_TICKET_TTL_MS;
+    // Bucket expiry to 12-hour windows so ?mt= stays identical across reloads & version polls,
+    // allowing browser Cache-Control: immutable to cache thumbnails instead of re-downloading every reload.
+    const exp =
+      Math.floor(now / MEDIA_TICKET_TTL_MS) * MEDIA_TICKET_TTL_MS + MEDIA_TICKET_TTL_MS * 2;
     const payload = `${tokenHash}.${exp}`;
     const sig = crypto
       .createHmac('sha256', this.getMediaTicketSecret())
@@ -1629,7 +1632,25 @@ export class LocalVaultDb {
     return resolved;
   }
 
+  private thumbMetaCache = new Map<
+    string,
+    { filePath: string; mime: string; sizeBytes: number; filename: string }
+  >();
+
+  private setThumbMetaCache(
+    id: string,
+    meta: { filePath: string; mime: string; sizeBytes: number; filename: string }
+  ): void {
+    if (this.thumbMetaCache.has(id)) this.thumbMetaCache.delete(id);
+    this.thumbMetaCache.set(id, meta);
+    if (this.thumbMetaCache.size > 2000) {
+      const oldest = this.thumbMetaCache.keys().next().value;
+      if (oldest) this.thumbMetaCache.delete(oldest);
+    }
+  }
+
   private removeThumbsForId(id: string): void {
+    this.thumbMetaCache.delete(id);
     if (!SAFE_MEDIA_ID_RE.test(id)) return;
     for (const ext of ['webp', 'jpg', 'png']) {
       try {
@@ -1675,6 +1696,12 @@ export class LocalVaultDb {
       }
       throw err;
     }
+    this.setThumbMetaCache(id, {
+      filePath: targetPath,
+      mime: detectedMime,
+      sizeBytes: buf.length,
+      filename,
+    });
     return {
       id,
       mime: detectedMime,
@@ -1687,6 +1714,12 @@ export class LocalVaultDb {
     id: string
   ): { filePath: string; mime: string; sizeBytes: number; filename: string } | null {
     if (!SAFE_MEDIA_ID_RE.test(id)) return null;
+    const cached = this.thumbMetaCache.get(id);
+    if (cached) {
+      this.thumbMetaCache.delete(id);
+      this.thumbMetaCache.set(id, cached);
+      return cached;
+    }
     const candidates: Array<{ ext: string; mime: string }> = [
       { ext: 'webp', mime: 'image/webp' },
       { ext: 'jpg', mime: 'image/jpeg' },
@@ -1698,10 +1731,44 @@ export class LocalVaultDb {
       if (fs.existsSync(filePath)) {
         try {
           const stat = fs.statSync(filePath);
-          return { filePath, mime: c.mime, sizeBytes: stat.size, filename };
+          const meta = { filePath, mime: c.mime, sizeBytes: stat.size, filename };
+          this.setThumbMetaCache(id, meta);
+          return meta;
         } catch {
           return null;
         }
+      }
+    }
+    return null;
+  }
+
+  async getMediaThumbAsync(
+    id: string
+  ): Promise<{ filePath: string; mime: string; sizeBytes: number; filename: string } | null> {
+    if (!SAFE_MEDIA_ID_RE.test(id)) return null;
+    const cached = this.thumbMetaCache.get(id);
+    if (cached) {
+      this.thumbMetaCache.delete(id);
+      this.thumbMetaCache.set(id, cached);
+      return cached;
+    }
+    const candidates: Array<{ ext: string; mime: string }> = [
+      { ext: 'webp', mime: 'image/webp' },
+      { ext: 'jpg', mime: 'image/jpeg' },
+      { ext: 'png', mime: 'image/png' },
+    ];
+    for (const c of candidates) {
+      const filename = `${id}.${c.ext}`;
+      const filePath = this.resolveSafeThumbPath(filename);
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (stat.isFile()) {
+          const meta = { filePath, mime: c.mime, sizeBytes: stat.size, filename };
+          this.setThumbMetaCache(id, meta);
+          return meta;
+        }
+      } catch {
+        // Not found for this extension; try next candidate
       }
     }
     return null;
